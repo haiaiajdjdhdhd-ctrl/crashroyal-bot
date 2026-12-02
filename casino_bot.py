@@ -8,121 +8,116 @@ import hmac
 import os
 import logging
 from urllib.parse import parse_qsl
-from aiohttp import web
+from contextlib import asynccontextmanager
+
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, WebAppInfo,
-    ReplyKeyboardMarkup, KeyboardButton, PreCheckoutQuery, SuccessfulPayment
+    ReplyKeyboardMarkup, KeyboardButton, PreCheckoutQuery
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import uvicorn
 
 # ─────────── CONFIG ───────────
 BOT_TOKEN = "9244901048:AAHlHeGwCwBM-3WSH4y0ERLCd1vgc9ujAh4"
-WEBAPP_URL = "https://haiaiajdjdhdhd-ctrl.github.io/webapp/" # Твой GitHub Pages
-DB_NAME = "crashroyal.db"
+WEBAPP_URL = "https://haiaiajdjdhdhd-ctrl.github.io/webapp/"
+DB_NAME = "gift_roulette.db"
 PORT = int(os.environ.get("PORT", 8081))
 MIN_BET = 10.0
-MAX_BET = 1_000_000.0
-BONUS_CD = 86400  # 24 часа
-BONUS_MIN, BONUS_MAX = 500, 1500
-REFERRAL_REWARD = 5000
+STAR_TO_COIN = 200  # 1 Star = 200 монет
 
-# Логирование
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# Хранилище активных игр (в памяти, для скорости)
-active_crashes: dict[int, dict] = {}
-active_mines: dict[int, dict] = {}
-active_upgraders: dict[int, dict] = {}
+# ─────────── RTP ENGINE ───────────
+class RTPEngine:
+    def __init__(self):
+        self.games = {
+            "cases": {"wagered": 0.0, "returned": 0.0, "target": 75.0, "swing": 5.0, "direction": "up"},
+            "mines": {"wagered": 0.0, "returned": 0.0, "target": 75.0, "swing": 5.0, "direction": "up"},
+            "upgrade": {"wagered": 0.0, "returned": 0.0, "target": 75.0, "swing": 5.0, "direction": "up"},
+            "crash": {"wagered": 0.0, "returned": 0.0, "target": 75.0, "swing": 5.0, "direction": "up"}
+        }
+    
+    def update(self, game: str, wagered: float, returned: float):
+        g = self.games.get(game)
+        if not g: return
+        g["wagered"] += wagered
+        g["returned"] += returned
+        
+        if g["wagered"] > 0:
+            real_rtp = (g["returned"] / g["wagered"]) * 100
+            if real_rtp > g["target"] + g["swing"]:
+                g["direction"] = "down"
+            elif real_rtp < g["target"] - g["swing"]:
+                g["direction"] = "up"
 
-# ─────────── DB INIT ───────────
+    def get_correction(self, game: str) -> dict:
+        g = self.games.get(game, {"wagered": 1, "returned": 1, "target": 75, "direction": "up"})
+        real_rtp = (g["returned"] / g["wagered"] * 100) if g["wagered"] > 0 else 75.0
+        diff = real_rtp - g["target"]
+        
+        mult = 1.0
+        if g["direction"] == "up":
+            mult = max(0.5, min(1.5, 1.0 + (diff / 100.0)))
+        else:
+            mult = max(0.5, min(1.5, 1.0 - (diff / 100.0)))
+            
+        return {
+            "case_ev_mult": mult,
+            "mine_force_prob": 0.1 if g["direction"] == "down" else 0.0,
+            "upgrade_mult": mult,
+            "crash_bust_bonus": 0.15 if g["direction"] == "down" else 0.0
+        }
+
+rtp_engine = RTPEngine()
+
+# ─────────── DB ───────────
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance REAL DEFAULT 0.0,
-                wins INTEGER DEFAULT 0,
-                losses INTEGER DEFAULT 0,
-                last_bonus REAL DEFAULT 0,
-                total_wagered REAL DEFAULT 0,
-                lang TEXT DEFAULT 'ru',
-                created_at REAL DEFAULT 0,
-                is_banned INTEGER DEFAULT 0
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS game_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                game_type TEXT,
-                bet REAL,
-                win_amount REAL,
-                multiplier REAL,
-                timestamp REAL
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                amount REAL,
-                type TEXT,
-                timestamp REAL
-            )
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS promo_codes (
-                code TEXT PRIMARY KEY,
-                amount REAL,
-                uses_left INTEGER,
-                created_at REAL
-            )
-        """)
+        await db.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+            balance REAL DEFAULT 0.0, bonus_balance REAL DEFAULT 0.0,
+            wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
+            last_bonus REAL DEFAULT 0, created_at REAL DEFAULT 0,
+            lang TEXT DEFAULT 'ru', is_banned INTEGER DEFAULT 0
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS inventory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, item_name TEXT, item_price REAL,
+            status TEXT DEFAULT 'inventory', -- inventory, sold
+            created_at REAL DEFAULT 0
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS game_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+            game_type TEXT, bet REAL, win_amount REAL,
+            multiplier REAL, timestamp REAL
+        )""")
         await db.commit()
-        logger.info("✅ База данных инициализирована")
 
-# ─────────── DB HELPERS ───────────
 async def get_user(user_id: int, username: str = "", first_name: str = ""):
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute(
-            "SELECT balance, wins, losses, last_bonus, total_wagered, lang, created_at, is_banned "
-            "FROM users WHERE user_id=?", (user_id,)
-        ) as cur:
+        async with db.execute("SELECT balance, bonus_balance, wins, losses, last_bonus, lang FROM users WHERE user_id=?", (user_id,)) as cur:
             row = await cur.fetchone()
-        
         if not row:
-            await db.execute(
-                "INSERT INTO users (user_id, username, first_name, balance, created_at, lang) "
-                "VALUES (?, ?, ?, 0.0, ?, 'ru')",
-                (user_id, username, first_name, time.time())
-            )
+            await db.execute("INSERT INTO users (user_id, username, first_name, balance, created_at) VALUES (?, ?, ?, 0.0, ?)", (user_id, username, first_name, time.time()))
             await db.commit()
-            return (0.0, 0, 0, 0, 0, 'ru', time.time(), 0)
+            return (0.0, 0.0, 0, 0, 0.0, 'ru')
         return row
 
-async def update_balance(user_id: int, amount: float):
+async def update_balance(user_id: int, amount: float, is_bonus: bool = False):
+    col = "bonus_balance" if is_bonus else "balance"
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
-        await db.commit()
-
-async def set_balance(user_id: int, amount: float):
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (amount, user_id))
-        await db.commit()
-
-async def add_wagered(user_id: int, amount: float):
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("UPDATE users SET total_wagered = total_wagered + ? WHERE user_id = ?", (amount, user_id))
+        await db.execute(f"UPDATE users SET {col} = {col} + ? WHERE user_id = ?", (amount, user_id))
         await db.commit()
 
 async def log_stat(user_id: int, win: bool):
@@ -131,505 +126,381 @@ async def log_stat(user_id: int, win: bool):
         await db.execute(f"UPDATE users SET {col} = {col} + 1 WHERE user_id = ?", (user_id,))
         await db.commit()
 
+async def add_inventory(user_id: int, name: str, price: float):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT INTO inventory (user_id, item_name, item_price, created_at) VALUES (?, ?, ?, ?)", (user_id, name, price, time.time()))
+        await db.commit()
+
 async def log_game(user_id: int, game_type: str, bet: float, win_amount: float, multiplier: float):
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO game_history (user_id, game_type, bet, win_amount, multiplier, timestamp) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, game_type, bet, win_amount, multiplier, time.time())
-        )
-        await db.commit()
-
-async def log_tx(user_id: int, amount: float, tx_type: str):
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO transactions (user_id, amount, type, timestamp) VALUES (?, ?, ?, ?)",
-            (user_id, amount, tx_type, time.time())
-        )
-        await db.commit()
-
-async def set_lang(user_id: int, lang: str):
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
+        await db.execute("INSERT INTO game_history (user_id, game_type, bet, win_amount, multiplier, timestamp) VALUES (?, ?, ?, ?, ?, ?)", (user_id, game_type, bet, win_amount, multiplier, time.time()))
         await db.commit()
 
 # ─────────── AUTH ───────────
 def verify_tg_data(init_data: str) -> dict | None:
     try:
         parsed_data = dict(parse_qsl(init_data))
-        if "hash" not in parsed_data:
-            return None
+        if "hash" not in parsed_data: return None
         hash_val = parsed_data.pop("hash")
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed_data.items()))
         secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        if calculated_hash == hash_val:
-            return json.loads(parsed_data["user"])
-    except Exception as e:
-        logger.error(f"Auth error: {e}")
+        if calculated_hash == hash_val: return json.loads(parsed_data["user"])
+    except Exception: pass
     return None
 
-# ─────────── API: PROFILE & BONUS ───────────
-async def api_profile(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        bal, wins, losses, last_bonus, wagered, lang, created, banned = await get_user(
-            uid, user.get("username", ""), user.get("first_name", "")
-        )
-        return web.json_response({
-            "id": uid, "name": user.get("first_name", "Игрок"),
-            "username": user.get("username", ""), "balance": bal,
-            "wins": wins, "losses": losses, "last_bonus": last_bonus,
-            "total_wagered": wagered, "lang": lang, "photo": user.get("photo_url", ""),
-            "created_at": created, "is_banned": banned
-        })
-    except Exception as e:
-        logger.error(f"Profile API error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+# ─────────── FASTAPI APP ───────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    yield
 
-async def api_bonus(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        _, _, _, last, _, _, _, _ = await get_user(uid)
-        
-        if time.time() - last < BONUS_CD:
-            return web.json_response({"error": "Бонус еще не готов"}, status=400)
-        
-        amount = random.randint(BONUS_MIN, BONUS_MAX)
-        await update_balance(uid, amount)
-        async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("UPDATE users SET last_bonus = ? WHERE user_id = ?", (time.time(), uid))
-            await db.commit()
-        await log_tx(uid, amount, "bonus")
-        
-        bal = (await get_user(uid))[0]
-        return web.json_response({"amount": amount, "balance": bal})
-    except Exception as e:
-        logger.error(f"Bonus API error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-async def api_set_lang(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        data = await request.json()
-        lang = data.get("lang", "ru")
-        if lang not in ["ru", "en"]:
-            return web.json_response({"error": "Bad lang"}, status=400)
-        await set_lang(user["id"], lang)
-        return web.json_response({"ok": True})
-    except Exception as e:
-        return web.json_response({"error": "server"}, status=500)
+# --- MODELS ---
+class DiceRequest(BaseModel):
+    bet: float
+    chance: float
 
-# ─────────── API: UPGRADER ───────────
-async def api_upgrade(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid in active_upgraders:
-            return web.json_response({"error": "Уже в игре"}, status=400)
-        
-        data = await request.json()
-        bet = float(data.get("bet", 0))
-        mult = float(data.get("mult", 2.0))
-        
-        if bet < MIN_BET or bet > MAX_BET:
-            return web.json_response({"error": "Неверная ставка"}, status=400)
-        if mult < 1.5 or mult > 50:
-            return web.json_response({"error": "Неверный множитель"}, status=400)
-        
-        bal = (await get_user(uid))[0]
-        if bal < bet:
-            return web.json_response({"error": "Мало средств"}, status=400)
-        
-        await update_balance(uid, -bet)
-        await add_wagered(uid, bet)
-        
-        win_chance = 95 / mult
-        win = random.random() * 100 < win_chance
-        
-        active_upgraders[uid] = {"bet": bet, "mult": mult, "win": win}
-        
-        return web.json_response({"balance": (await get_user(uid))[0], "win": win, "mult": mult})
-    except Exception as e:
-        logger.error(f"Upgrade API error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+class MinesStart(BaseModel):
+    bet: float
+    mines: int
 
-async def api_cashout_upgrade(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid not in active_upgraders:
-            return web.json_response({"error": "Нет игры"}, status=400)
-        
-        g = active_upgraders[uid]
-        win_amt = 0.0
-        
-        if g["win"]:
-            win_amt = g["bet"] * g["mult"]
-            await update_balance(uid, win_amt)
-            await log_stat(uid, True)
-            await log_game(uid, "upgrade", g["bet"], win_amt, g["mult"])
-        else:
-            await log_stat(uid, False)
-            await log_game(uid, "upgrade", g["bet"], 0, 0.0)
-        
-        del active_upgraders[uid]
-        
-        return web.json_response({"balance": (await get_user(uid))[0], "win": g["win"], "win_amt": win_amt})
-    except Exception as e:
-        logger.error(f"Upgrade cashout error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+class MinesClick(BaseModel):
+    index: int
 
-# ─────────── API: DICE ───────────
-async def api_play_dice(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        data = await request.json()
-        
-        bet = float(data.get("bet", 0))
-        chance = float(data.get("chance", 50))
-        
-        if bet < MIN_BET or bet > MAX_BET:
-            return web.json_response({"error": "Неверная ставка"}, status=400)
-        if chance < 10 or chance > 90:
-            return web.json_response({"error": "Неверный шанс"}, status=400)
-        
-        bal = (await get_user(uid))[0]
-        if bal < bet:
-            return web.json_response({"error": "Мало средств"}, status=400)
-        
-        await update_balance(uid, -bet)
-        await add_wagered(uid, bet)
-        
-        win = random.random() * 100 < chance
-        mult = (100 / chance) * 0.975
-        win_amt = 0.0
-        
-        if win:
-            win_amt = bet * mult
-            await update_balance(uid, win_amt)
-            await log_stat(uid, True)
-            await log_game(uid, "dice", bet, win_amt, mult)
-        else:
-            await log_stat(uid, False)
-            await log_game(uid, "dice", bet, 0, 0.0)
-        
-        return web.json_response({"win": win, "win_amt": win_amt, "balance": (await get_user(uid))[0]})
-    except Exception as e:
-        logger.error(f"Dice API error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+class UpgradeStart(BaseModel):
+    bet: float
+    target_price: float
 
-# ─────────── API: MINES ───────────
-async def api_start_mines(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid in active_mines:
-            return web.json_response({"error": "Игра уже идет"}, status=400)
-        
-        data = await request.json()
-        bet = float(data.get("bet", 0))
-        mines_count = int(data.get("mines", 5))
-        
-        if bet < MIN_BET or bet > MAX_BET:
-            return web.json_response({"error": "Неверная ставка"}, status=400)
-        if mines_count < 1 or mines_count > 8:
-            return web.json_response({"error": "Неверное кол-во мин"}, status=400)
-        
-        bal = (await get_user(uid))[0]
-        if bal < bet:
-            return web.json_response({"error": "Мало средств"}, status=400)
-        
-        await update_balance(uid, -bet)
-        await add_wagered(uid, bet)
-        
-        mines = random.sample(range(9), mines_count)
-        active_mines[uid] = {
-            "bet": bet, "mines": mines, "opened": [], "mines_count": mines_count,
-            "start_time": time.time()
-        }
-        
-        return web.json_response({"balance": (await get_user(uid))[0]})
-    except Exception as e:
-        logger.error(f"Mines start error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+class InvoiceRequest(BaseModel):
+    stars: int
 
-async def api_click_mine(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid not in active_mines:
-            return web.json_response({"error": "Нет игры"}, status=400)
-        
-        data = await request.json()
-        cell = int(data.get("index"))
-        
-        if cell < 0 or cell > 8:
-            return web.json_response({"error": "Неверная клетка"}, status=400)
-        
-        g = active_mines[uid]
-        
-        if cell in g["opened"]:
-            return web.json_response({"error": "Уже открыто"}, status=400)
-        
-        if cell in g["mines"]:
-            # Попал на мину
-            await log_stat(uid, False)
-            await log_game(uid, "mines", g["bet"], 0, 0.0)
-            del active_mines[uid]
-            return web.json_response({"is_mine": True, "mines": g["mines"], "balance": (await get_user(uid))[0]})
-        
-        g["opened"].append(cell)
-        safe_total = 9 - g["mines_count"]
-        
-        # Гипергеометрическое распределение (упрощенное)
-        comb = 1.0
-        for i in range(len(g["opened"])):
-            comb *= (safe_total - i) / (9 - i)
-        mult = (1.0 / comb) * 0.97
-        
-        if len(g["opened"]) == safe_total:
-            # Победа
-            win = g["bet"] * mult
-            await update_balance(uid, win)
-            await log_stat(uid, True)
-            await log_game(uid, "mines", g["bet"], win, mult)
-            del active_mines[uid]
-            return web.json_response({"is_mine": False, "mult": mult, "win": win, "balance": (await get_user(uid))[0], "end": True})
-        
-        return web.json_response({"is_mine": False, "mult": mult})
-    except Exception as e:
-        logger.error(f"Mines click error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+class SellItem(BaseModel):
+    item_id: int
 
-async def api_cashout_mines(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
+# --- API ENDPOINTS ---
+
+@app.get("/api/profile")
+async def api_profile(request: Request):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403, "Auth failed")
+    uid = user["id"]
+    bal, bonus, wins, losses, last_bonus, lang = await get_user(uid, user.get("username", ""), user.get("first_name", ""))
+    
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT id, item_name, item_price FROM inventory WHERE user_id=? AND status='inventory'", (uid,)) as cur:
+            inv = await cur.fetchall()
+            
+    return {
+        "id": uid, "name": user.get("first_name", "Игрок"), "balance": bal, "bonus_balance": bonus,
+        "wins": wins, "losses": losses, "last_bonus": last_bonus, "lang": lang,
+        "photo": user.get("photo_url", ""),
+        "inventory": [{"id": i[0], "name": i[1], "price": i[2]} for i in inv]
+    }
+
+@app.post("/api/bonus")
+async def api_bonus(request: Request):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    _, _, _, _, last, _ = await get_user(uid)
+    if time.time() - last < 86400: raise HTTPException(400, "Not ready")
+    
+    amount = random.randint(500, 1500)
+    await update_balance(uid, amount)
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET last_bonus = ? WHERE user_id = ?", (time.time(), uid))
+        await db.commit()
+    return {"amount": amount, "balance": (await get_user(uid))[0]}
+
+@app.post("/api/play_dice")
+async def api_play_dice(request: Request, data: DiceRequest):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    bal = (await get_user(uid))[0]
+    
+    if data.bet < MIN_BET or bal < data.bet: raise HTTPException(400, "Мало средств")
+    if not (10 <= data.chance <= 90): raise HTTPException(400, "Неверный шанс")
+    
+    await update_balance(uid, -data.bet)
+    corr = rtp_engine.get_correction("cases")
+    adjusted_chance = min(95, max(5, data.chance * corr["case_ev_mult"]))
+    
+    win = random.random() * 100 < adjusted_chance
+    mult = (100 / data.chance) * 0.975
+    win_amt = data.bet * mult if win else 0.0
+    
+    if win: await update_balance(uid, win_amt)
+    await log_stat(uid, win)
+    await log_game(uid, "dice", data.bet, win_amt, mult if win else 0)
+    rtp_engine.update("cases", data.bet, win_amt)
+    
+    return {"win": win, "win_amt": win_amt, "balance": (await get_user(uid))[0]}
+
+# --- MINES ---
+active_mines = {}
+
+@app.post("/api/start_mines")
+async def api_start_mines(request: Request, data: MinesStart):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    bal = (await get_user(uid))[0]
+    if data.bet < MIN_BET or bal < data.bet: raise HTTPException(400, "Мало средств")
+    
+    await update_balance(uid, -data.bet)
+    mines = random.sample(range(9), data.mines)
+    active_mines[uid] = {"bet": data.bet, "mines": mines, "opened": [], "mine_count": data.mines}
+    return {"balance": (await get_user(uid))[0]}
+
+@app.post("/api/click_mine")
+async def api_click_mine(request: Request, data: MinesClick):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    if uid not in active_mines: raise HTTPException(400, "Нет игры")
+    
+    g = active_mines[uid]
+    if data.index in g["opened"]: raise HTTPException(400, "Уже открыто")
+    
+    corr = rtp_engine.get_correction("mines")
+    # Принудительный подрыв (RTP)
+    if random.random() < corr["mine_force_prob"] and len(g["opened"]) > 2:
+        g["mines"].append(data.index) # Делаем мину
+    
+    if data.index in g["mines"]:
+        del active_mines[uid]
+        await log_stat(uid, False)
+        return {"is_mine": True, "mines": g["mines"], "balance": (await get_user(uid))[0]}
         
-        if uid not in active_mines or not active_mines[uid]["opened"]:
-            return web.json_response({"error": "Нет игры"}, status=400)
-        
-        g = active_mines[uid]
-        safe_total = 9 - g["mines_count"]
-        comb = 1.0
-        for i in range(len(g["opened"])):
-            comb *= (safe_total - i) / (9 - i)
-        mult = (1.0 / comb) * 0.97
-        
+    g["opened"].append(data.index)
+    safe_total = 9 - g["mine_count"]
+    comb = 1.0
+    for i in range(len(g["opened"])): comb *= (safe_total - i) / (9 - i)
+    mult = (1.0 / comb) * 0.97
+    
+    if len(g["opened"]) == safe_total:
         win = g["bet"] * mult
         await update_balance(uid, win)
         await log_stat(uid, True)
         await log_game(uid, "mines", g["bet"], win, mult)
+        rtp_engine.update("mines", g["bet"], win)
         del active_mines[uid]
+        return {"is_mine": False, "mult": mult, "win": win, "balance": (await get_user(uid))[0], "end": True}
         
-        return web.json_response({"win": win, "balance": (await get_user(uid))[0]})
-    except Exception as e:
-        logger.error(f"Mines cashout error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+    return {"is_mine": False, "mult": mult}
 
-# ─────────── API: CRASH ───────────
-async def api_start_crash(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid in active_crashes:
-            return web.json_response({"error": "Игра уже идет"}, status=400)
-        
-        data = await request.json()
-        bet = float(data.get("bet", 0))
-        
-        if bet < MIN_BET or bet > MAX_BET:
-            return web.json_response({"error": "Неверная ставка"}, status=400)
-        
-        bal = (await get_user(uid))[0]
-        if bal < bet:
-            return web.json_response({"error": "Мало средств"}, status=400)
-        
-        await update_balance(uid, -bet)
-        await add_wagered(uid, bet)
-        
-        crash_point = round(random.uniform(1.01, 10.0), 2)
-        active_crashes[uid] = {
-            "bet": bet, "crash_point": crash_point, "start_time": time.time(),
-            "cashed_out": False
-        }
-        
-        return web.json_response({
-            "balance": (await get_user(uid))[0],
-            "start_time": time.time()
-        })
-    except Exception as e:
-        logger.error(f"Crash start error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+@app.post("/api/cashout_mines")
+async def api_cashout_mines(request: Request):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    if uid not in active_mines or not active_mines[uid]["opened"]: raise HTTPException(400, "Нет игры")
+    
+    g = active_mines[uid]
+    safe_total = 9 - g["mine_count"]
+    comb = 1.0
+    for i in range(len(g["opened"])): comb *= (safe_total - i) / (9 - i)
+    mult = (1.0 / comb) * 0.97
+    
+    win = g["bet"] * mult
+    await update_balance(uid, win)
+    await log_stat(uid, True)
+    await log_game(uid, "mines", g["bet"], win, mult)
+    rtp_engine.update("mines", g["bet"], win)
+    del active_mines[uid]
+    return {"win": win, "balance": (await get_user(uid))[0]}
 
-async def api_cashout_crash(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        uid = user["id"]
-        
-        if uid not in active_crashes:
-            return web.json_response({"error": "Нет игры"}, status=400)
-        
-        g = active_crashes[uid]
-        
-        if g["cashed_out"]:
-            return web.json_response({"error": "Уже забрали"}, status=400)
-        
-        data = await request.json()
-        client_mult = float(data.get("mult", 1.0))
-        elapsed = time.time() - g["start_time"]
-        
-        # Защита от читов: сервер считает, каким должен быть множитель
-        server_mult = 1.0 + (elapsed * 0.15)
-        
-        if client_mult > server_mult + 0.5:
-            del active_crashes[uid]
-            return web.json_response({"error": "Читерство"}, status=400)
-        
-        if client_mult >= g["crash_point"]:
-            # Игрок не успел
-            g["cashed_out"] = True
-            await log_stat(uid, False)
-            await log_game(uid, "crash", g["bet"], 0, 0.0)
-            del active_crashes[uid]
-            return web.json_response({"error": "Краш!", "crash_point": g["crash_point"]}, status=400)
-        
-        win = g["bet"] * client_mult
-        await update_balance(uid, win)
+# --- UPGRADE ---
+@app.post("/api/upgrade")
+async def api_upgrade(request: Request, data: UpgradeStart):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    bal = (await get_user(uid))[0]
+    if data.bet < MIN_BET or bal < data.bet: raise HTTPException(400, "Мало средств")
+    
+    await update_balance(uid, -data.bet)
+    corr = rtp_engine.get_correction("upgrade")
+    
+    # Шанс = (ставка / цена цели) * множитель
+    raw_chance = (data.bet / data.target_price) * 100
+    chance = min(90, max(1, raw_chance * corr["upgrade_mult"]))
+    
+    win = random.random() * 100 < chance
+    win_amt = data.target_price if win else 0.0
+    
+    if win:
+        await update_balance(uid, win_amt)
+        await add_inventory(uid, f"Предмет за {data.target_price}", data.target_price)
         await log_stat(uid, True)
-        await log_game(uid, "crash", g["bet"], win, client_mult)
-        g["cashed_out"] = True
-        del active_crashes[uid]
+    else:
+        await log_stat(uid, False)
         
-        return web.json_response({"win": win, "balance": (await get_user(uid))[0]})
-    except Exception as e:
-        logger.error(f"Crash cashout error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+    await log_game(uid, "upgrade", data.bet, win_amt, 0)
+    rtp_engine.update("upgrade", data.bet, win_amt)
+    
+    return {"win": win, "win_amt": win_amt, "balance": (await get_user(uid))[0]}
 
-# ─────────── BOT COMMANDS ───────────
+# --- CASES ---
+@app.post("/api/open_case")
+async def api_open_case(request: Request, data: dict):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    price = data.get("price", 100)
+    bal = (await get_user(uid))[0]
+    if bal < price: raise HTTPException(400, "Мало средств")
+    
+    await update_balance(uid, -price)
+    corr = rtp_engine.get_correction("cases")
+    
+    # Простая генерация предмета (в реальности нужен список призов)
+    prizes = [
+        {"name": "Обычный", "price": price * 0.5, "chance": 50 * corr["case_ev_mult"]},
+        {"name": "Редкий", "price": price * 1.5, "chance": 30 * corr["case_ev_mult"]},
+        {"name": "Эпик", "price": price * 4.0, "chance": 15 * corr["case_ev_mult"]},
+        {"name": "Легенда", "price": price * 10.0, "chance": 5 * corr["case_ev_mult"]}
+    ]
+    
+    total_chance = sum(p["chance"] for p in prizes)
+    r = random.random() * total_chance
+    acc = 0
+    won = prizes[0]
+    for p in prizes:
+        acc += p["chance"]
+        if r <= acc:
+            won = p
+            break
+            
+    await update_balance(uid, won["price"])
+    await add_inventory(uid, won["name"], won["price"])
+    await log_game(uid, "cases", price, won["price"], 0)
+    rtp_engine.update("cases", price, won["price"])
+    
+    return {"item": won, "balance": (await get_user(uid))[0]}
+
+# --- INVENTORY ---
+@app.post("/api/sell_item")
+async def api_sell_item(request: Request, data: SellItem):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    uid = user["id"]
+    
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT item_price FROM inventory WHERE id=? AND user_id=? AND status='inventory'", (data.item_id, uid)) as cur:
+            row = await cur.fetchone()
+        if not row: raise HTTPException(400, "Предмет не найден")
+        
+        price = row[0]
+        await db.execute("UPDATE inventory SET status='sold' WHERE id=?", (data.item_id,))
+        await db.commit()
+        
+    await update_balance(uid, price)
+    return {"balance": (await get_user(uid))[0]}
+
+# --- INVOICE (STARS) ---
+@app.post("/api/invoice")
+async def api_create_invoice(request: Request, data: InvoiceRequest):
+    user = verify_tg_data(request.query_params.get("initData", ""))
+    if not user: raise HTTPException(403)
+    
+    if data.stars < 1 or data.stars > 1000: raise HTTPException(400, "От 1 до 1000 Stars")
+    amount = data.stars * STAR_TO_COIN
+    
+    try:
+        await bot.send_invoice(
+            chat_id=user["id"], title=f"{amount} монет", description=f"Пополнение на {amount}",
+            payload=f"donate_{amount}", provider_token="", currency="XTR",
+            prices=[LabeledPrice(label="Stars", amount=data.stars)]
+        )
+        return {"ok": True}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+# ─────────── WEBSOCKET CRASH ───────────
+active_crash_players = {}
+crash_state = {"phase": "waiting", "mult": 1.0, "crash_at": 0, "time_left": 5}
+
+@app.websocket("/ws/crash")
+async def websocket_crash(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        while True:
+            data = await websocket.receive_json()
+            action = data.get("action")
+            
+            if action == "bet":
+                init_data = data.get("initData", "")
+                user = verify_tg_data(init_data)
+                if not user: continue
+                
+                bet = float(data.get("bet", 0))
+                uid = user["id"]
+                bal = (await get_user(uid))[0]
+                
+                if crash_state["phase"] == "waiting" and bet >= MIN_BET and bal >= bet:
+                    await update_balance(uid, -bet)
+                    active_crash_players[uid] = {"bet": bet, "cashed_out": False, "mult": 1.0}
+                    await websocket.send_json({"type": "bet_ok", "balance": (await get_user(uid))[0]})
+                    
+            elif action == "cashout":
+                uid = verify_tg_data(data.get("initData", ""))["id"]
+                if uid in active_crash_players and not active_crash_players[uid]["cashed_out"]:
+                    p = active_crash_players[uid]
+                    p["cashed_out"] = True
+                    win = p["bet"] * crash_state["mult"]
+                    await update_balance(uid, win)
+                    await log_game(uid, "crash", p["bet"], win, crash_state["mult"])
+                    rtp_engine.update("crash", p["bet"], win)
+                    await websocket.send_json({"type": "cashout_ok", "win": win, "balance": (await get_user(uid))[0]})
+                    
+    except WebSocketDisconnect:
+        pass
+
+# Фоновая задача для краша
+async def crash_loop():
+    while True:
+        # Ожидание
+        crash_state["phase"] = "waiting"
+        crash_state["mult"] = 1.0
+        crash_state["time_left"] = 5
+        active_crash_players.clear()
+        await asyncio.sleep(5)
+        
+        # Игра
+        crash_state["phase"] = "running"
+        corr = rtp_engine.get_correction("crash")
+        
+        # Генерация точки краша с бонусом RTP
+        base_crash = max(1.01, 0.97 / (1 - random.random()))
+        if random.random() < corr["crash_bust_bonus"]:
+            base_crash = 1.0 # Мгновенный краш
+            
+        crash_state["crash_at"] = min(base_crash, 50.0)
+        
+        while crash_state["mult"] < crash_state["crash_at"]:
+            crash_state["mult"] += 0.01 * crash_state["mult"]
+            await asyncio.sleep(0.1)
+            
+        crash_state["phase"] = "crashed"
+        crash_state["mult"] = crash_state["crash_at"]
+        await asyncio.sleep(3)
+
+# ─────────── TELEGRAM BOT ───────────
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    try:
-        await get_user(message.from_user.id, message.from_user.username or "", message.from_user.first_name or "")
-        
-        text = (
-            f"👋 <b>Добро пожаловать в CrashRoyal, {message.from_user.first_name}!</b>\n\n"
-            f"🆔 Твой ID: <code>{message.from_user.id}</code>\n"
-            f"💰 Баланс: <b>{(await get_user(message.from_user.id))[0]:.2f} ★</b>\n\n"
-            f"<i>Это не казино. Играй на виртуальные монеты. Вывода средств нет.</i>"
-        )
-        
-        kb = ReplyKeyboardMarkup(keyboard=[
-            [KeyboardButton(text="👤 Профиль")],
-            [KeyboardButton(text="🌐 Язык / Language")]
-        ], resize_keyboard=True)
-        
-        web_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎮 Открыть CrashRoyal", web_app=WebAppInfo(url=WEBAPP_URL))]
-        ])
-        
-        await message.answer(text, reply_markup=kb)
-        await message.answer("👇 Нажми кнопку ниже:", reply_markup=web_kb)
-    except Exception as e:
-        logger.error(f"Start error: {e}")
+    await get_user(message.from_user.id, message.from_user.username or "", message.from_user.first_name or "")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть Gift Roulette", web_app=WebAppInfo(url=WEBAPP_URL))]])
+    await message.answer("👑 <b>Gift Roulette</b>\n\nИграй на виртуальные монеты и собирай коллекцию подарков.\nЭто не казино, вывода нет.", reply_markup=kb)
 
-@dp.message(F.text == "👤 Профиль")
-async def bot_profile(message: types.Message):
-    try:
-        bal, wins, losses, _, wagered, lang, _, _ = await get_user(message.from_user.id)
-        await message.answer(
-            f"👤 <b>Твой профиль</b>\n\n"
-            f"🆔 ID: <code>{message.from_user.id}</code>\n"
-            f"💰 Баланс: <b>{bal:.2f} ★</b>\n"
-            f"🏆 Побед: {wins}\n"
-            f"💀 Поражений: {losses}\n"
-            f"📊 Всего ставок: {wagered:.2f} ★\n"
-            f"🌐 Язык: {lang.upper()}"
-        )
-    except Exception as e:
-        logger.error(f"Profile error: {e}")
-
-@dp.message(F.text.in_(["🌐 Язык / Language", "/lang"]))
-async def bot_lang(message: types.Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🇷🇺 Русский", callback_data="setlang_ru")],
-        [InlineKeyboardButton(text="🇬🇧 English", callback_data="setlang_en")]
-    ])
-    await message.answer("Выбери язык / Choose language:", reply_markup=kb)
-
-@dp.callback_query(F.data.startswith("setlang_"))
-async def set_lang_cb(call: types.CallbackQuery):
-    try:
-        lang = call.data.split("_")[1]
-        await set_lang(call.from_user.id, lang)
-        await call.answer(f"✅ Язык: {lang.upper()}")
-        await call.message.edit_text(f"✅ Язык изменен на {lang.upper()}")
-    except Exception as e:
-        logger.error(f"Lang cb error: {e}")
-
-# ─────────── TELEGRAM STARS ───────────
-async def api_create_invoice(request):
-    try:
-        user = verify_tg_data(request.query.get("initData", ""))
-        if not user:
-            return web.json_response({"error": "auth"}, status=403)
-        
-        data = await request.json()
-        stars = int(data.get("stars", 10))
-        
-        if stars < 1 or stars > 1000:
-            return web.json_response({"error": "От 1 до 1000 Stars"}, status=400)
-        
-        amount = stars * 200  # 1 Star = 200 монет
-        
-        try:
-            await bot.send_invoice(
-                chat_id=user["id"],
-                title=f"{amount} монет",
-                description=f"Пополнение баланса на {amount} виртуальных монет",
-                payload=f"donate_{amount}",
-                provider_token="",
-                currency="XTR",
-                prices=[LabeledPrice(label="Stars", amount=stars)]
-            )
-            return web.json_response({"ok": True})
-        except Exception as e:
-            logger.error(f"Invoice send error: {e}")
-            return web.json_response({"error": str(e)}, status=500)
-    except Exception as e:
-        logger.error(f"Invoice API error: {e}")
-        return web.json_response({"error": "server"}, status=500)
+@dp.message(Command("admin"))
+async def admin_panel(message: types.Message):
+    if message.from_user.id != 5784283526: return
+    await message.answer(f"📊 <b>RTP Stats:</b>\n{json.dumps(rtp_engine.games, indent=2)}")
 
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery):
@@ -637,75 +508,23 @@ async def pre_checkout(q: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def on_pay(message: types.Message):
-    try:
-        amount = int(message.successful_payment.invoice_payload.split("_")[1])
-        await update_balance(message.from_user.id, amount)
-        await log_tx(message.from_user.id, amount, "donate")
-        await message.answer(f"✅ Баланс пополнен на <b>{amount}</b> монет!")
-    except Exception as e:
-        logger.error(f"Payment error: {e}")
+    amount = int(message.successful_payment.invoice_payload.split("_")[1])
+    await update_balance(message.from_user.id, amount)
+    await message.answer(f"✅ Баланс пополнен на {amount} ★")
 
-# ─────────── MIDDLEWARE (Anti-spam) ───────────
-@dp.message()
-async def ignore_all(message: types.Message):
-    pass
-
-# ─────────── LAUNCH ───────────
-async def on_startup(app: web.Application):
-    await init_db()
-
+# ─────────── MAIN ───────────
 async def main():
-    # 1. Запуск API (aiohttp)
-    app = web.Application()
+    # Запуск фоновой задачи для Краша
+    asyncio.create_task(crash_loop())
     
-    # Маршруты API
-    app.router.add_get("/api/profile", api_profile)
-    app.router.add_post("/api/bonus", api_bonus)
-    app.router.add_post("/api/set_lang", api_set_lang)
-    app.router.add_post("/api/upgrade", api_upgrade)
-    app.router.add_post("/api/cashout_upgrade", api_cashout_upgrade)
-    app.router.add_post("/api/play_dice", api_play_dice)
-    app.router.add_post("/api/start_mines", api_start_mines)
-    app.router.add_post("/api/click_mine", api_click_mine)
-    app.router.add_post("/api/cashout_mines", api_cashout_mines)
-    app.router.add_post("/api/start_crash", api_start_crash)
-    app.router.add_post("/api/cashout_crash", api_cashout_crash)
-    app.router.add_post("/api/invoice", api_create_invoice)
+    # Запуск FastAPI в фоне
+    config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="info")
+    server = uvicorn.Server(config)
+    asyncio.create_task(server.serve())
     
-    # CORS
-    async def cors_middleware(app, handler):
-        async def middleware_handler(request):
-            if request.method == "OPTIONS":
-                return web.Response(headers={
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Headers": "*",
-                    "Access-Control-Allow-Methods": "POST, GET, OPTIONS"
-                })
-            response = await handler(request)
-            response.headers["Access-Control-Allow-Origin"] = "*"
-            return response
-        return middleware_handler
-    app.middlewares.append(cors_middleware)
-    
-    app.on_startup.append(on_startup)
-    
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info(f"✅ API запущен на порту {PORT}")
-    
-    # 2. Запуск Бота
-    logger.info("🚀 Бот запускается...")
+    # Запуск бота
     await bot.delete_webhook(drop_pending_updates=True)
-    
-    try:
-        await dp.start_polling(bot)
-    except Exception as e:
-        logger.error(f"Polling error: {e}")
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("Бот остановлен")
+    asyncio.run(main())
