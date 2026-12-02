@@ -1,958 +1,574 @@
-# ═══════════════════════════════════════════════════════════════════════════════
-# CRASHROYAL: ЧАСТЬ 1 - ЯДРО, БАЗА ДАННЫХ, RTP, API ПРОФИЛЯ
-# ═══════════════════════════════════════════════════════════════════════════════
+"""CrashRoyal backend.
+
+Virtual points only: no deposits, withdrawals, prizes with cash value, or Telegram Stars.
+Game outcomes use independent server-side randomness; there is no player-specific RTP steering.
+"""
+from __future__ import annotations
+
 import asyncio
-import aiosqlite
-import json
-import random
-import time
 import hashlib
 import hmac
-import os
+import json
 import logging
-from urllib.parse import parse_qsl
+import os
+import random
+import time
 from contextlib import asynccontextmanager
-from typing import Optional, List, Dict, Any, Tuple
+from html import escape
+from typing import Any
+from urllib.parse import parse_qsl
 
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart, Command
-from aiogram.types import (
-    InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, WebAppInfo,
-    ReplyKeyboardMarkup, KeyboardButton, PreCheckoutQuery, CallbackQuery
-)
+import aiosqlite
+from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-
-from fastapi import FastAPI, Request, HTTPException, WebSocket, WebSocketDisconnect
+from aiogram.filters import Command, CommandStart
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 
-# ─────────── КОНФИГУРАЦИЯ ───────────
-BOT_TOKEN = "9244901048:AAHlHeGwCwBM-3WSH4y0ERLCd1vgc9ujAh4"
-ADMIN_ID = 5784283526
-WEBAPP_URL = "https://haiaiajdjdhdhd-ctrl.github.io/webapp/"
-DB_NAME = "crashroyal.db"
-PORT = int(os.environ.get("PORT", 8081))
+# ── Configuration ────────────────────────────────────────────────────────────
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://haiaiajdjdhdhd-ctrl.github.io/webapp/")
+DB_NAME = os.getenv("DB_NAME", "crashroyal.db")
+PORT = int(os.getenv("PORT", "8081"))
+ALLOWED_ORIGINS = [x.strip() for x in os.getenv("ALLOWED_ORIGINS", "https://haiaiajdjdhdhd-ctrl.github.io").split(",") if x.strip()]
+MIN_BET = 100
+MAX_BET = 1_000_000
+BONUS_COOLDOWN = 86_400
+BONUS_MIN, BONUS_MAX = 500, 1_500
+UPGRADE_MULTS = (1.5, 2, 3, 5, 10, 25, 50)
+INIT_DATA_MAX_AGE = 86_400
 
-# Игровые константы
-MIN_BET = 10.0
-MAX_BET = 1_000_000.0
-BONUS_CD = 86400
-BONUS_MIN = 500
-BONUS_MAX = 1500
-STAR_TO_COIN = 200
-REFERRAL_REWARD = 5000
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("CrashRoyal")
+if not BOT_TOKEN:
+    log.warning("BOT_TOKEN is not set. Set it in the hosting environment before starting the bot.")
 
-# Настройка логирования
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler()
-    ]
-)
-logger = logging.getLogger("CrashRoyal")
-
-# Инициализация бота и диспетчера
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
 dp = Dispatcher()
+rng = random.SystemRandom()
+user_locks: dict[int, asyncio.Lock] = {}
+active_crashes: dict[int, dict[str, Any]] = {}
+active_mines: dict[int, dict[str, Any]] = {}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: RTP-ДВИЖОК (Управление маржой казино)
-# ═══════════════════════════════════════════════════════════════════════════════
-class RTPEngine:
-    """
-    Движок, который следит за тем, сколько денег игроки ставят и сколько выводят.
-    Если игроки выигрывают слишком много (реальный RTP > целевого), движок 
-    переключается в фазу "down" и начинает подкручивать шансы в пользу казино.
-    Если проигрывают слишком много - переключается в "up" и дает им выиграть.
-    """
-    def __init__(self):
-        # Статистика по каждой игре
-        self.games: Dict[str, Dict[str, Any]] = {
-            "mines": {
-                "wagered": 0.0,
-                "returned": 0.0,
-                "target": 75.0,
-                "swing": 5.0,
-                "direction": "up"
-            },
-            "upgrade": {
-                "wagered": 0.0,
-                "returned": 0.0,
-                "target": 75.0,
-                "swing": 5.0,
-                "direction": "up"
-            },
-            "dice": {
-                "wagered": 0.0,
-                "returned": 0.0,
-                "target": 75.0,
-                "swing": 5.0,
-                "direction": "up"
-            },
-            "crash": {
-                "wagered": 0.0,
-                "returned": 0.0,
-                "target": 75.0,
-                "swing": 5.0,
-                "direction": "up"
-            },
-            "cases": {
-                "wagered": 0.0,
-                "returned": 0.0,
-                "target": 75.0,
-                "swing": 5.0,
-                "direction": "up"
-            }
-        }
-    
-    def update(self, game: str, wagered: float, returned: float):
-        """Обновляет статистику после каждой игры и переключает фазу."""
-        g = self.games.get(game)
-        if not g:
-            return
-            
-        g["wagered"] += wagered
-        g["returned"] += returned
-        
-        if g["wagered"] > 0:
-            real_rtp = (g["returned"] / g["wagered"]) * 100
-            
-            # Если реальный RTP вышел за верхнюю границу - переключаем вниз
-            if real_rtp > g["target"] + g["swing"]:
-                g["direction"] = "down"
-                logger.info(f"RTP {game}: переключение в фазу DOWN (реальный {real_rtp:.1f}%)")
-            
-            # Если реальный RTP упал ниже нижней границы - переключаем вверх
-            elif real_rtp < g["target"] - g["swing"]:
-                g["direction"] = "up"
-                logger.info(f"RTP {game}: переключение в фазу UP (реальный {real_rtp:.1f}%)")
 
-    def get_correction(self, game: str) -> Dict[str, float]:
-        """
-        Возвращает коэффициенты коррекции для конкретной игры.
-        Эти коэффициенты используются в математике игр для подкрутки шансов.
-        """
-        g = self.games.get(game)
-        if not g:
-            return {
-                "case_ev_mult": 1.0,
-                "mine_force_prob": 0.0,
-                "upgrade_mult": 1.0,
-                "crash_bust_bonus": 0.0
-            }
-            
-        real_rtp = (g["returned"] / g["wagered"] * 100) if g["wagered"] > 0 else 75.0
-        diff = real_rtp - g["target"]
-        
-        mult = 1.0
-        if g["direction"] == "up":
-            # Щедрая фаза: даем игрокам больше шансов
-            mult = max(0.5, min(1.5, 1.0 + (diff / 100.0)))
-        else:
-            # Фаза экстракции: забираем свое
-            mult = max(0.5, min(1.5, 1.0 - (diff / 100.0)))
-            
-        return {
-            "case_ev_mult": mult,
-            "mine_force_prob": 0.1 if g["direction"] == "down" else 0.0,
-            "upgrade_mult": mult,
-            "crash_bust_bonus": 0.15 if g["direction"] == "down" else 0.0
-        }
-    
-    def get_stats(self) -> Dict[str, Any]:
-        """Возвращает полную статистику для админ-панели."""
-        stats = {}
-        for game, data in self.games.items():
-            if data["wagered"] > 0:
-                real_rtp = (data["returned"] / data["wagered"]) * 100
-            else:
-                real_rtp = 0.0
-            stats[game] = {
-                "wagered": round(data["wagered"], 2),
-                "returned": round(data["returned"], 2),
-                "real_rtp": round(real_rtp, 2),
-                "target": data["target"],
-                "direction": data["direction"]
-            }
-        return stats
+def lock_for(uid: int) -> asyncio.Lock:
+    return user_locks.setdefault(uid, asyncio.Lock())
 
-# Глобальный экземпляр RTP-движка
-rtp_engine = RTPEngine()
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: РАБОТА С БАЗОЙ ДАННЫХ (SQLite + aiosqlite)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-async def init_db():
-    """
-    Создает все необходимые таблицы при первом запуске.
-    Безопасно вызывать повторно - используется IF NOT EXISTS.
-    """
+# ── Database ─────────────────────────────────────────────────────────────────
+async def init_db() -> None:
     async with aiosqlite.connect(DB_NAME) as db:
-        # Таблица пользователей
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance REAL DEFAULT 0.0,
-                bonus_balance REAL DEFAULT 0.0,
-                wins INTEGER DEFAULT 0,
-                losses INTEGER DEFAULT 0,
-                last_bonus REAL DEFAULT 0,
-                created_at REAL DEFAULT 0,
-                lang TEXT DEFAULT 'ru',
-                is_banned INTEGER DEFAULT 0,
-                referral_id INTEGER DEFAULT NULL,
-                total_wagered REAL DEFAULT 0.0
-            )
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA foreign_keys=ON")
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL DEFAULT '', first_name TEXT NOT NULL DEFAULT '',
+            balance REAL NOT NULL DEFAULT 0 CHECK(balance >= 0),
+            wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0,
+            last_bonus REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL DEFAULT 0,
+            lang TEXT NOT NULL DEFAULT 'ru', is_banned INTEGER NOT NULL DEFAULT 0,
+            total_wagered REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS inventory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            item_name TEXT NOT NULL, item_price REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'inventory', created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS game_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            game_type TEXT NOT NULL, bet REAL NOT NULL DEFAULT 0,
+            win_amount REAL NOT NULL DEFAULT 0, multiplier REAL NOT NULL DEFAULT 0,
+            timestamp REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            amount REAL NOT NULL, tx_type TEXT NOT NULL, timestamp REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS daily_cases (
+            user_id INTEGER PRIMARY KEY, opened_at REAL NOT NULL, item_name TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_inventory_user ON inventory(user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_history_user ON game_history(user_id, timestamp);
         """)
-        
-        # Таблица инвентаря
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS inventory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                item_name TEXT,
-                item_price REAL,
-                status TEXT DEFAULT 'inventory',
-                created_at REAL DEFAULT 0
-            )
-        """)
-        
-        # Таблица выполненных заданий
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                task_id TEXT,
-                completed_at REAL DEFAULT 0
-            )
-        """)
-        
-        # Таблица истории игр
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS game_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                game_type TEXT,
-                bet REAL,
-                win_amount REAL,
-                multiplier REAL,
-                timestamp REAL
-            )
-        """)
-        
-        # Таблица транзакций
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                amount REAL,
-                tx_type TEXT,
-                timestamp REAL
-            )
-        """)
-        
+        # Migrate databases created by the earlier prototype.
+        cur = await db.execute("PRAGMA table_info(users)")
+        columns = {row[1] for row in await cur.fetchall()}
+        migrations = {
+            "username": "TEXT NOT NULL DEFAULT ''", "first_name": "TEXT NOT NULL DEFAULT ''",
+            "balance": "REAL NOT NULL DEFAULT 0", "wins": "INTEGER NOT NULL DEFAULT 0",
+            "losses": "INTEGER NOT NULL DEFAULT 0", "last_bonus": "REAL NOT NULL DEFAULT 0",
+            "created_at": "REAL NOT NULL DEFAULT 0", "lang": "TEXT NOT NULL DEFAULT 'ru'",
+            "is_banned": "INTEGER NOT NULL DEFAULT 0", "total_wagered": "REAL NOT NULL DEFAULT 0",
+        }
+        for name, decl in migrations.items():
+            if name not in columns:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
         await db.commit()
-        logger.info("✅ База данных успешно инициализирована")
+    log.info("Database initialized")
 
-async def get_user(user_id: int, username: str = "", first_name: str = "") -> Tuple:
-    """
-    Получает пользователя из БД. Если его нет - создает нового.
-    Возвращает кортеж: (balance, wins, losses, last_bonus, lang, is_banned)
-    """
+
+async def ensure_user(uid: int, username: str = "", first_name: str = "") -> None:
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute(
-            "SELECT balance, wins, losses, last_bonus, lang, is_banned FROM users WHERE user_id=?",
-            (user_id,)
-        ) as cur:
-            row = await cur.fetchone()
-            
+        await db.execute(
+            "INSERT INTO users(user_id,username,first_name,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
+            (uid, username, first_name, time.time()),
+        )
+        await db.commit()
+
+
+async def user_row(uid: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE user_id=?", (uid,))
+        row = await cur.fetchone()
         if not row:
-            # Создаем нового пользователя с нулевым балансом
-            await db.execute(
-                "INSERT INTO users (user_id, username, first_name, balance, created_at) VALUES (?, ?, ?, 0.0, ?)",
-                (user_id, username, first_name, time.time())
-            )
-            await db.commit()
-            logger.info(f"Новый пользователь: {user_id} ({first_name})")
-            return (0.0, 0, 0, 0.0, 'ru', 0)
-            
+            raise HTTPException(404, "Профиль не найден")
+        if row["is_banned"]:
+            raise HTTPException(403, "Аккаунт ограничен")
         return row
 
-async def update_balance(user_id: int, amount: float):
-    """Изменяет баланс пользователя на указанную сумму."""
+
+async def change_balance(uid: int, delta: float, *, wager: float = 0) -> float:
+    """Atomic balance update; negative balances are rejected by the SQL predicate."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "UPDATE users SET balance=balance+?, total_wagered=total_wagered+? "
+            "WHERE user_id=? AND is_banned=0 AND balance+?>=0",
+            (delta, wager, uid, delta),
+        )
+        if cur.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(400, "Недостаточно игровых очков")
+        cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+        row = await cur.fetchone()
+        await db.commit()
+        return float(row[0])
+
+
+async def record_game(uid: int, game: str, bet: float, returned: float, mult: float, won: bool) -> None:
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (amount, user_id)
+            "INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)",
+            (uid, game, bet, returned, mult, time.time()),
         )
+        await db.execute(f"UPDATE users SET {'wins' if won else 'losses'}={'wins' if won else 'losses'}+1 WHERE user_id=?", (uid,))
         await db.commit()
 
-async def log_stat(user_id: int, win: bool):
-    """Записывает победу или поражение в статистику."""
-    async with aiosqlite.connect(DB_NAME) as db:
-        col = "wins" if win else "losses"
-        await db.execute(
-            f"UPDATE users SET {col} = {col} + 1 WHERE user_id = ?",
-            (user_id,)
-        )
-        await db.commit()
 
-async def add_inventory(user_id: int, name: str, price: float):
-    """Добавляет предмет в инвентарь пользователя."""
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO inventory (user_id, item_name, item_price, created_at) VALUES (?, ?, ?, ?)",
-            (user_id, name, price, time.time())
-        )
-        await db.commit()
-
-async def log_game(user_id: int, game_type: str, bet: float, win_amount: float, multiplier: float):
-    """Записывает игру в историю."""
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO game_history (user_id, game_type, bet, win_amount, multiplier, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-            (user_id, game_type, bet, win_amount, multiplier, time.time())
-        )
-        await db.commit()
-
-async def log_transaction(user_id: int, amount: float, tx_type: str):
-    """Записывает транзакцию в историю."""
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO transactions (user_id, amount, tx_type, timestamp) VALUES (?, ?, ?, ?)",
-            (user_id, amount, tx_type, time.time())
-        )
-        await db.commit()
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: АУТЕНТИФИКАЦИЯ TELEGRAM WEBAPP
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def verify_tg_data(init_data: str) -> Optional[dict]:
-    """
-    Проверяет подпись initData от Telegram WebApp.
-    Возвращает данные пользователя, если подпись верна, иначе None.
-    """
+# ── Telegram WebApp authentication ───────────────────────────────────────────
+def verify_tg_data(init_data: str) -> dict | None:
+    if not BOT_TOKEN or not init_data:
+        return None
     try:
-        parsed_data = dict(parse_qsl(init_data))
-        if "hash" not in parsed_data:
+        pairs = parse_qsl(init_data, keep_blank_values=True)
+        data = dict(pairs)
+        received_hash = data.pop("hash", None)
+        if not received_hash or "user" not in data or "auth_date" not in data:
             return None
-            
-        hash_val = parsed_data.pop("hash")
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed_data.items()))
-        
-        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-        
-        if calculated_hash == hash_val:
-            return json.loads(parsed_data["user"])
-    except Exception as e:
-        logger.error(f"Auth error: {e}")
-    return None
+        auth_date = int(data["auth_date"])
+        now = int(time.time())
+        if auth_date > now + 60 or now - auth_date > INIT_DATA_MAX_AGE:
+            return None
+        check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received_hash):
+            return None
+        parsed_user = json.loads(data["user"])
+        return parsed_user if isinstance(parsed_user, dict) and "id" in parsed_user else None
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: FASTAPI ПРИЛОЖЕНИЕ И МОДЕЛИ
-# ═══════════════════════════════════════════════════════════════════════════════
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Инициализация БД при старте FastAPI."""
-    await init_db()
-    yield
-    logger.info("FastAPI stopped")
-
-app = FastAPI(lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-# Модели запросов (Pydantic)
-class DiceRequest(BaseModel):
-    bet: float
-    chance: float
-
-class MinesStart(BaseModel):
-    bet: float
-    mines: int
-
-class MinesClick(BaseModel):
-    index: int
-
-class UpgradeStart(BaseModel):
-    bet: float
-    target_price: float
-
-class InvoiceRequest(BaseModel):
-    stars: int
-
-class SellItem(BaseModel):
-    item_id: int
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: ПРОФИЛЬ
-# ═══════════════════════════════════════════════════════════════════════════════
-
-@app.get("/api/profile")
-async def api_profile(request: Request):
-    """
-    Возвращает данные профиля пользователя.
-    Включает: баланс, статистику, инвентарь, язык.
-    """
+async def auth_user(request: Request) -> dict:
+    # Telegram sends initData in the query string in this existing frontend.
     user = verify_tg_data(request.query_params.get("initData", ""))
     if not user:
-        raise HTTPException(403, "Authentication failed")
-        
-    uid = user["id"]
-    bal, wins, losses, last, lang, banned = await get_user(
-        uid, user.get("username", ""), user.get("first_name", "")
-    )
-    
-    if banned:
-        raise HTTPException(403, "User is banned")
-    
-    # Получаем инвентарь
+        raise HTTPException(403, "Не удалось подтвердить Telegram-профиль")
+    await ensure_user(int(user["id"]), user.get("username", ""), user.get("first_name", ""))
+    await user_row(int(user["id"]))
+    return user
+
+
+def validate_bet(value: float) -> int:
+    if not isinstance(value, (int, float)) or not float(value).is_integer():
+        raise HTTPException(400, "Ставка должна быть целым числом")
+    bet = int(value)
+    if bet < MIN_BET or bet > MAX_BET:
+        raise HTTPException(400, f"Ставка должна быть от {MIN_BET} до {MAX_BET}")
+    return bet
+
+
+# ── API models ───────────────────────────────────────────────────────────────
+class UpgradeRequest(BaseModel):
+    bet: int = Field(ge=MIN_BET, le=MAX_BET)
+    mult: float
+
+class DiceRequest(BaseModel):
+    bet: int = Field(ge=MIN_BET, le=MAX_BET)
+    chance: float = Field(ge=10, le=90)
+
+class MinesStart(BaseModel):
+    bet: int = Field(ge=MIN_BET, le=MAX_BET)
+    mines: int = Field(ge=1, le=24)
+
+class MinesClick(BaseModel):
+    index: int = Field(ge=0, le=24)
+
+class SellItem(BaseModel):
+    item_id: int = Field(gt=0)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await init_db()
+    yield
+    log.info("FastAPI stopped")
+
+app = FastAPI(title="CrashRoyal API", version="2.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+# ── Profile and daily reward ─────────────────────────────────────────────────
+@app.get("/api/profile")
+async def api_profile(request: Request):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    row = await user_row(uid)
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute(
-            "SELECT id, item_name, item_price FROM inventory WHERE user_id=? AND status='inventory'",
-            (uid,)
-        ) as cur:
-            inv = await cur.fetchall()
-            
+        cur = await db.execute("SELECT id,item_name,item_price FROM inventory WHERE user_id=? AND status='inventory' ORDER BY id DESC", (uid,))
+        inventory = await cur.fetchall()
+        cur = await db.execute("SELECT COUNT(*) FROM game_history WHERE user_id=?", (uid,))
+        games = (await cur.fetchone())[0]
     return {
-        "id": uid,
-        "name": user.get("first_name", "Игрок"),
-        "balance": bal,
-        "wins": wins,
-        "losses": losses,
-        "last_bonus": last,
-        "lang": lang,
-        "photo": user.get("photo_url", ""),
-        "inventory": [{"id": i[0], "name": i[1], "price": i[2]} for i in inv]
+        "id": uid, "name": user.get("first_name", "Игрок"), "balance": row["balance"],
+        "wins": row["wins"], "losses": row["losses"], "last_bonus": row["last_bonus"],
+        "lang": row["lang"], "photo": user.get("photo_url", ""), "games": games,
+        "inventory": [{"id": x[0], "name": x[1], "price": x[2]} for x in inventory],
     }
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# КОНЕЦ ЧАСТИ 1
-# ═══════════════════════════════════════════════════════════════════════════════
-# В следующей части: Эндпоинты для Бонуса, Dice, Mines, Upgrade, Sell Item, Invoice
-# и Telegram Бот (команды /start, /adminpanel, обработка платежей)
-# ═══════════════════════════════════════════════════════════════════════════════
-# ═══════════════════════════════════════════════════════════════════════════════
-# CRASHROYAL: ЧАСТЬ 2 - ИГРОВАЯ ЛОГИКА, БОНУСЫ, ИНВОЙСЫ И БОТ
-# ═══════════════════════════════════════════════════════════════════════════════
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: БОНУС
-# ═══════════════════════════════════════════════════════════════════════════════
 
 @app.post("/api/bonus")
 async def api_bonus(request: Request):
-    """
-    Выдает ежедневный бонус.
-    Проверяет кулдаун 24 часа, начисляет случайную сумму от BONUS_MIN до BONUS_MAX.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    bal, wins, losses, last, lang, banned = await get_user(uid)
-    
-    if banned:
-        raise HTTPException(403, "Banned")
-        
-    if time.time() - last < BONUS_CD:
-        raise HTTPException(400, "Бонус еще не готов")
-    
-    # Генерируем случайную сумму
-    amount = random.randint(BONUS_MIN, BONUS_MAX)
-    await update_balance(uid, amount)
-    
-    # Обновляем время последнего бонуса
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("UPDATE users SET last_bonus = ? WHERE user_id = ?", (time.time(), uid))
-        await db.commit()
-        
-    await log_transaction(uid, amount, "bonus")
-    new_bal = (await get_user(uid))[0]
-    
-    logger.info(f"Бонус выдан юзеру {uid}: +{amount} ★")
-    return {"amount": amount, "balance": new_bal}
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        row = await user_row(uid)
+        now = time.time()
+        remaining = BONUS_COOLDOWN - (now - float(row["last_bonus"]))
+        if remaining > 0:
+            raise HTTPException(400, f"Бонус будет доступен через {int(remaining)} сек.")
+        amount = rng.randint(BONUS_MIN, BONUS_MAX)
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute("UPDATE users SET balance=balance+?,last_bonus=? WHERE user_id=? AND last_bonus=?", (amount, now, uid, row["last_bonus"]))
+            if cur.rowcount != 1:
+                await db.rollback()
+                raise HTTPException(409, "Бонус уже был получен")
+            await db.execute("INSERT INTO transactions(user_id,amount,tx_type,timestamp) VALUES(?,?,?,?)", (uid, amount, "daily_bonus", now))
+            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+            balance = (await cur.fetchone())[0]
+            await db.commit()
+        return {"amount": amount, "balance": balance}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: DICE (Кости/Колесо)
-# ═══════════════════════════════════════════════════════════════════════════════
 
+# ── Upgrader: same UI payload as index.html, no RTP manipulation ──────────────
+@app.post("/api/upgrade")
+async def api_upgrade(request: Request, data: UpgradeRequest):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    if data.mult not in UPGRADE_MULTS:
+        raise HTTPException(400, "Недопустимый множитель")
+    async with lock_for(uid):
+        await user_row(uid)
+        chance = min(95.0, 95.0 / data.mult)
+        roll = rng.random() * 100
+        won = roll < chance
+        payout = int(data.bet * data.mult) if won else 0
+        # Debit and payout happen atomically from the player's point balance.
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute("UPDATE users SET balance=balance-?,total_wagered=total_wagered+? WHERE user_id=? AND balance>=? AND is_banned=0", (data.bet, data.bet, uid, data.bet))
+            if cur.rowcount != 1:
+                await db.rollback()
+                raise HTTPException(400, "Недостаточно игровых очков")
+            if won:
+                await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (payout, uid))
+                await db.execute("INSERT INTO inventory(user_id,item_name,item_price,created_at) VALUES(?,?,?,?)", (uid, f"Награда x{data.mult:g}", payout, time.time()))
+            await db.execute("UPDATE users SET " + ("wins=wins+1" if won else "losses=losses+1") + " WHERE user_id=?", (uid,))
+            await db.execute("INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)", (uid, "upgrade", data.bet, payout, data.mult if won else 0, time.time()))
+            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+            balance = (await cur.fetchone())[0]
+            await db.commit()
+        return {"roll": round(roll, 4), "chance": round(chance, 2), "win": won, "win_amount": payout, "balance": balance}
+
+
+# ── Crash: crash point is generated and retained only on the server ──────────
+@app.post("/api/start_crash")
+async def api_start_crash(request: Request):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    body = await request.json()
+    bet = validate_bet(body.get("bet", 0))
+    async with lock_for(uid):
+        if uid in active_crashes:
+            raise HTTPException(409, "Раунд Crash уже запущен")
+        await user_row(uid)
+        balance = await change_balance(uid, -bet, wager=bet)
+        # Independent round point. Never returned to the client before the round ends.
+        point = max(1.01, round(0.97 / max(1.0 - rng.random(), 0.0001), 2))
+        point = min(point, 100.0)
+        active_crashes[uid] = {"bet": bet, "crash_point": point, "started": time.time()}
+        return {"balance": balance, "started": True}
+
+
+@app.get("/api/crash_status")
+async def api_crash_status(request: Request):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        game = active_crashes.get(uid)
+        if not game:
+            return {"active": False, "balance": (await user_row(uid))["balance"]}
+        elapsed = time.time() - game["started"]
+        current = 1.0 + 0.022 * elapsed + 0.0008 * elapsed * elapsed
+        if current >= game["crash_point"]:
+            del active_crashes[uid]
+            await record_game(uid, "crash", game["bet"], 0, 0, False)
+            return {"active": False, "crashed": True, "balance": (await user_row(uid))["balance"]}
+        return {"active": True, "mult": round(current, 2)}
+
+
+@app.post("/api/cashout_crash")
+async def api_cashout_crash(request: Request):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    body = await request.json()
+    try:
+        requested = float(body.get("mult", 1.0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Некорректный множитель")
+    async with lock_for(uid):
+        game = active_crashes.get(uid)
+        if not game:
+            raise HTTPException(400, "Нет активного раунда")
+        elapsed = time.time() - game["started"]
+        # Server and client use the same growth curve: 1 + 0.022*t + acceleration.
+        server_mult = 1.0 + 0.022 * elapsed + 0.0008 * elapsed * elapsed
+        if server_mult >= game["crash_point"] or requested > server_mult + 0.15:
+            del active_crashes[uid]
+            await record_game(uid, "crash", game["bet"], 0, 0, False)
+            return {"win": 0, "balance": (await user_row(uid))["balance"], "crashed": True}
+        mult = min(requested, server_mult, game["crash_point"] - 0.01)
+        mult = max(1.0, mult)
+        payout = int(game["bet"] * mult)
+        balance = await change_balance(uid, payout)
+        await record_game(uid, "crash", game["bet"], payout, mult, True)
+        del active_crashes[uid]
+        return {"win": payout, "multiplier": round(mult, 2), "balance": balance, "crashed": False}
+
+
+# ── Dice ─────────────────────────────────────────────────────────────────────
 @app.post("/api/play_dice")
 async def api_play_dice(request: Request, data: DiceRequest):
-    """
-    Игра Dice. Игрок выбирает шанс победы (10-90%).
-    Чем ниже шанс - тем выше множитель.
-    Использует RTP-коррекцию для подкрутки шансов.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    bal, wins, losses, last, lang, banned = await get_user(uid)
-    
-    if banned:
-        raise HTTPException(403, "Banned")
-    if data.bet < MIN_BET or data.bet > MAX_BET:
-        raise HTTPException(400, f"Ставка должна быть от {MIN_BET} до {MAX_BET}")
-    if bal < data.bet:
-        raise HTTPException(400, "Недостаточно средств")
-    if not (10 <= data.chance <= 90):
-        raise HTTPException(400, "Шанс должен быть от 10 до 90%")
-    
-    # Списываем ставку
-    await update_balance(uid, -data.bet)
-    
-    # Получаем коррекцию от RTP-движка
-    corr = rtp_engine.get_correction("dice")
-    
-    # Корректируем шанс (RTP влияет на вероятность)
-    adjusted_chance = min(95, max(5, data.chance * corr["case_ev_mult"]))
-    
-    # Определяем победу
-    win = random.random() * 100 < adjusted_chance
-    mult = (100 / data.chance) * 0.975 # Комиссия 2.5%
-    win_amt = data.bet * mult if win else 0.0
-    
-    if win:
-        await update_balance(uid, win_amt)
-        await log_stat(uid, True)
-    else:
-        await log_stat(uid, False)
-        
-    await log_game(uid, "dice", data.bet, win_amt, mult if win else 0)
-    rtp_engine.update("dice", data.bet, win_amt)
-    
-    return {
-        "win": win, 
-        "win_amt": win_amt, 
-        "balance": (await get_user(uid))[0]
-    }
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        await user_row(uid)
+        won = rng.random() * 100 < data.chance
+        multiplier = 97.5 / data.chance
+        payout = int(data.bet * multiplier) if won else 0
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute("UPDATE users SET balance=balance-?,total_wagered=total_wagered+? WHERE user_id=? AND balance>=?", (data.bet, data.bet, uid, data.bet))
+            if cur.rowcount != 1:
+                await db.rollback()
+                raise HTTPException(400, "Недостаточно игровых очков")
+            if won:
+                await db.execute("UPDATE users SET balance=balance+?,wins=wins+1 WHERE user_id=?", (payout, uid))
+            else:
+                await db.execute("UPDATE users SET losses=losses+1 WHERE user_id=?", (uid,))
+            await db.execute("INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)", (uid, "dice", data.bet, payout, multiplier if won else 0, time.time()))
+            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+            balance = (await cur.fetchone())[0]
+            await db.commit()
+        return {"win": won, "win_amt": payout, "balance": balance}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: MINES (Сапер)
-# ═══════════════════════════════════════════════════════════════════════════════
 
-# Хранилище активных игр в памяти
-active_mines: Dict[int, Dict[str, Any]] = {}
-
+# ── Mines ────────────────────────────────────────────────────────────────────
 @app.post("/api/start_mines")
 async def api_start_mines(request: Request, data: MinesStart):
-    """
-    Начинает игру Mines.
-    Генерирует позиции мин, списывает ставку.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    bal, wins, losses, last, lang, banned = await get_user(uid)
-    
-    if banned:
-        raise HTTPException(403, "Banned")
-    if data.bet < MIN_BET or data.bet > MAX_BET:
-        raise HTTPException(400, "Неверная ставка")
-    if bal < data.bet:
-        raise HTTPException(400, "Недостаточно средств")
-    if data.mines < 1 or data.mines > 24:
-        raise HTTPException(400, "Количество мин от 1 до 24")
-    
-    # Списываем ставку
-    await update_balance(uid, -data.bet)
-    
-    # Генерируем мины
-    mines = random.sample(range(25), data.mines)
-    active_mines[uid] = {
-        "bet": data.bet, 
-        "mines": mines, 
-        "opened": [], 
-        "mine_count": data.mines
-    }
-    
-    return {"balance": (await get_user(uid))[0]}
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        if uid in active_mines:
+            raise HTTPException(409, "Игра Mines уже запущена")
+        await user_row(uid)
+        balance = await change_balance(uid, -data.bet, wager=data.bet)
+        active_mines[uid] = {"bet": data.bet, "mines": set(rng.sample(range(25), data.mines)), "opened": set(), "mine_count": data.mines}
+        return {"balance": balance}
+
 
 @app.post("/api/click_mine")
 async def api_click_mine(request: Request, data: MinesClick):
-    """
-    Обрабатывает клик по клетке.
-    Проверяет, не мина ли там.
-    Если безопасно - увеличивает множитель.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    if uid not in active_mines:
-        raise HTTPException(400, "Нет активной игры")
-        
-    g = active_mines[uid]
-    
-    if data.index in g["opened"]:
-        raise HTTPException(400, "Эта клетка уже открыта")
-        
-    # RTP-коррекция (принудительный подрыв)
-    corr = rtp_engine.get_correction("mines")
-    if random.random() < corr["mine_force_prob"] and len(g["opened"]) > 2:
-        # Подкидываем мину, если RTP требует
-        if data.index not in g["mines"]:
-            g["mines"].append(data.index)
-    
-    # Проверка на мину
-    if data.index in g["mines"]:
-        del active_mines[uid]
-        await log_stat(uid, False)
-        await log_game(uid, "mines", g["bet"], 0, 0)
-        return {
-            "is_mine": True, 
-            "mines": g["mines"], 
-            "balance": (await get_user(uid))[0]
-        }
-        
-    # Безопасная клетка
-    g["opened"].append(data.index)
-    safe_total = 25 - g["mine_count"]
-    
-    # Расчет множителя (комбинаторика)
-    comb = 1.0
-    for i in range(len(g["opened"])):
-        comb *= (safe_total - i) / (25 - i)
-    mult = (1.0 / comb) * 0.97 # Комиссия 3%
-    
-    # Если открыли все безопасные клетки - автоматическая победа
-    if len(g["opened"]) == safe_total:
-        win = g["bet"] * mult
-        await update_balance(uid, win)
-        await log_stat(uid, True)
-        await log_game(uid, "mines", g["bet"], win, mult)
-        rtp_engine.update("mines", g["bet"], win)
-        del active_mines[uid]
-        return {
-            "is_mine": False, 
-            "mult": mult, 
-            "win": win, 
-            "balance": (await get_user(uid))[0], 
-            "end": True
-        }
-        
-    return {"is_mine": False, "mult": mult}
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        game = active_mines.get(uid)
+        if not game:
+            raise HTTPException(400, "Нет активной игры")
+        if data.index in game["opened"]:
+            raise HTTPException(400, "Клетка уже открыта")
+        if data.index in game["mines"]:
+            del active_mines[uid]
+            await record_game(uid, "mines", game["bet"], 0, 0, False)
+            return {"is_mine": True, "mines": sorted(game["mines"]), "balance": (await user_row(uid))["balance"], "end": True}
+        game["opened"].add(data.index)
+        safe_total = 25 - game["mine_count"]
+        probability = 1.0
+        for i in range(len(game["opened"])):
+            probability *= (safe_total - i) / (25 - i)
+        multiplier = (1 / probability) * 0.97
+        if len(game["opened"]) == safe_total:
+            payout = int(game["bet"] * multiplier)
+            balance = await change_balance(uid, payout)
+            await record_game(uid, "mines", game["bet"], payout, multiplier, True)
+            del active_mines[uid]
+            return {"is_mine": False, "mult": multiplier, "win": payout, "balance": balance, "end": True}
+        return {"is_mine": False, "mult": round(multiplier, 3), "opened": len(game["opened"])}
+
 
 @app.post("/api/cashout_mines")
 async def api_cashout_mines(request: Request):
-    """
-    Забирает текущий выигрыш в Mines.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    if uid not in active_mines or not active_mines[uid]["opened"]:
-        raise HTTPException(400, "Нет игры для кэшаута")
-        
-    g = active_mines[uid]
-    safe_total = 25 - g["mine_count"]
-    
-    # Расчет множителя
-    comb = 1.0
-    for i in range(len(g["opened"])):
-        comb *= (safe_total - i) / (25 - i)
-    mult = (1.0 / comb) * 0.97
-    
-    win = g["bet"] * mult
-    await update_balance(uid, win)
-    await log_stat(uid, True)
-    await log_game(uid, "mines", g["bet"], win, mult)
-    rtp_engine.update("mines", g["bet"], win)
-    del active_mines[uid]
-    
-    return {"win": win, "balance": (await get_user(uid))[0]}
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        game = active_mines.get(uid)
+        if not game or not game["opened"]:
+            raise HTTPException(400, "Нет игры для получения результата")
+        safe_total = 25 - game["mine_count"]
+        probability = 1.0
+        for i in range(len(game["opened"])):
+            probability *= (safe_total - i) / (25 - i)
+        multiplier = (1 / probability) * 0.97
+        payout = int(game["bet"] * multiplier)
+        balance = await change_balance(uid, payout)
+        await record_game(uid, "mines", game["bet"], payout, multiplier, True)
+        del active_mines[uid]
+        return {"win": payout, "balance": balance}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: UPGRADE (Апгрейд предмета)
-# ═══════════════════════════════════════════════════════════════════════════════
 
-@app.post("/api/upgrade")
-async def api_upgrade(request: Request, data: UpgradeStart):
-    """
-    Апгрейд предмета. Игрок ставит ставку и пытается получить предмет дороже.
-    Шанс = (ставка / цена цели) * коррекция RTP.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    bal, wins, losses, last, lang, banned = await get_user(uid)
-    
-    if banned:
-        raise HTTPException(403, "Banned")
-    if data.bet < MIN_BET or data.bet > MAX_BET:
-        raise HTTPException(400, "Неверная ставка")
-    if bal < data.bet:
-        raise HTTPException(400, "Недостаточно средств")
-    if data.target_price <= data.bet:
-        raise HTTPException(400, "Цель должна быть дороже ставки")
-    
-    # Списываем ставку
-    await update_balance(uid, -data.bet)
-    
-    # RTP-коррекция
-    corr = rtp_engine.get_correction("upgrade")
-    raw_chance = (data.bet / data.target_price) * 100
-    chance = min(90, max(1, raw_chance * corr["upgrade_mult"]))
-    
-    # Определяем победу
-    win = random.random() * 100 < chance
-    win_amt = data.target_price if win else 0.0
-    
-    if win:
-        await update_balance(uid, win_amt)
-        await add_inventory(uid, f"Предмет за {data.target_price}", data.target_price)
-        await log_stat(uid, True)
-    else:
-        await log_stat(uid, False)
-        
-    await log_game(uid, "upgrade", data.bet, win_amt, 0)
-    rtp_engine.update("upgrade", data.bet, win_amt)
-    
-    return {
-        "win": win, 
-        "win_amt": win_amt, 
-        "balance": (await get_user(uid))[0]
-    }
+# ── Free daily cosmetic case ─────────────────────────────────────────────────
+@app.post("/api/open_case")
+async def api_open_case(request: Request):
+    user = await auth_user(request)
+    uid = int(user["id"])
+    items = ["✨ Звёздный след", "👑 Королевская корона", "💠 Аметистовый значок", "🌙 Лунный аватар", "🔥 Огненная рамка"]
+    async with lock_for(uid):
+        now = time.time()
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute("SELECT opened_at FROM daily_cases WHERE user_id=?", (uid,))
+            row = await cur.fetchone()
+            if row and now - row[0] < BONUS_COOLDOWN:
+                await db.rollback()
+                raise HTTPException(400, "Новый набор будет доступен через 24 часа")
+            item = rng.choice(items)
+            await db.execute("INSERT INTO daily_cases(user_id,opened_at,item_name) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET opened_at=excluded.opened_at,item_name=excluded.item_name", (uid, now, item))
+            await db.execute("INSERT INTO inventory(user_id,item_name,item_price,status,created_at) VALUES(?,?,0,'inventory',?)", (uid, item, now))
+            await db.commit()
+        return {"item": item, "opened_at": now}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: ПРОДАЖА ПРЕДМЕТА
-# ═══════════════════════════════════════════════════════════════════════════════
 
+# ── Inventory sale: returns virtual points only ──────────────────────────────
 @app.post("/api/sell_item")
 async def api_sell_item(request: Request, data: SellItem):
-    """
-    Продает предмет из инвентаря.
-    Начисляет стоимость предмета на баланс.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    uid = user["id"]
-    
-    async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute(
-            "SELECT item_price FROM inventory WHERE id=? AND user_id=? AND status='inventory'",
-            (data.item_id, uid)
-        ) as cur:
+    user = await auth_user(request)
+    uid = int(user["id"])
+    async with lock_for(uid):
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute("SELECT item_price FROM inventory WHERE id=? AND user_id=? AND status='inventory'", (data.item_id, uid))
             row = await cur.fetchone()
-            
-        if not row:
-            raise HTTPException(400, "Предмет не найден")
-            
-        price = row[0]
-        
-        # Помечаем как проданный
-        await db.execute(
-            "UPDATE inventory SET status='sold' WHERE id=?",
-            (data.item_id,)
-        )
-        await db.commit()
-        
-    # Начисляем деньги
-    await update_balance(uid, price)
-    await log_transaction(uid, price, "sell_item")
-    
-    return {"balance": (await get_user(uid))[0]}
+            if not row:
+                await db.rollback()
+                raise HTTPException(404, "Предмет не найден")
+            price = int(row[0])
+            await db.execute("UPDATE inventory SET status='sold' WHERE id=? AND user_id=?", (data.item_id, uid))
+            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, uid))
+            await db.execute("INSERT INTO transactions(user_id,amount,tx_type,timestamp) VALUES(?,?,?,?)", (uid, price, "virtual_item_sale", time.time()))
+            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+            balance = (await cur.fetchone())[0]
+            await db.commit()
+        return {"balance": balance}
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# ЭНДПОИНТ: СОЗДАНИЕ ИНВОЙСА (TELEGRAM STARS)
-# ═══════════════════════════════════════════════════════════════════════════════
 
-@app.post("/api/invoice")
-async def api_create_invoice(request: Request, data: InvoiceRequest):
-    """
-    Создает счет для оплаты через Telegram Stars.
-    Отправляет инвойс в чат с ботом.
-    """
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user:
-        raise HTTPException(403, "Auth failed")
-        
-    if data.stars < 1 or data.stars > 1000:
-        raise HTTPException(400, "Количество Stars от 1 до 1000")
-    
-    amount = data.stars * STAR_TO_COIN
-    
-    try:
-        await bot.send_invoice(
-            chat_id=user["id"],
-            title=f"{amount} монет",
-            description=f"Пополнение баланса на {amount} виртуальных монет",
-            payload=f"donate_{amount}",
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(label="Stars", amount=data.stars)]
-        )
-        logger.info(f"Инвойс отправлен юзеру {user['id']} на {data.stars} Stars")
-        return {"ok": True}
-    except Exception as e:
-        logger.error(f"Invoice error: {e}")
-        raise HTTPException(500, "Ошибка создания счета")
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: TELEGRAM БОТ (КОМАНДЫ)
-# ═══════════════════════════════════════════════════════════════════════════════
-
+# ── Telegram bot ─────────────────────────────────────────────────────────────
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    """Обработка команды /start."""
-    await get_user(
-        message.from_user.id, 
-        message.from_user.username or "", 
-        message.from_user.first_name or ""
-    )
-    
-    bal = (await get_user(message.from_user.id))[0]
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎮 Открыть CrashRoyal", web_app=WebAppInfo(url=WEBAPP_URL))]
-    ])
-    
+    u = message.from_user
+    await ensure_user(u.id, u.username or "", u.first_name or "")
+    row = await user_row(u.id)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎮 Открыть CrashRoyal", web_app=WebAppInfo(url=WEBAPP_URL))
+    ]])
     await message.answer(
-        f"👋 <b>Привет, {message.from_user.first_name}!</b>\n\n"
-        f"🆔 Твой ID: <code>{message.from_user.id}</code>\n"
-        f"💰 Баланс: <b>{bal:.2f} ★</b>\n\n"
-        f"<i>Это не казино. Игра на виртуальные монеты. Вывода нет.</i>",
-        reply_markup=kb
+        f"👑 <b>CrashRoyal</b>\n\nПривет, {escape(u.first_name or 'игрок')}!\n"
+        f"🪙 Игровые очки: <b>{int(row['balance'])}</b>\n\n"
+        "Аркадные режимы с виртуальными очками. Нет денежных ставок, пополнений или вывода.",
+        reply_markup=keyboard,
     )
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: АДМИН-ПАНЕЛЬ
-# ═══════════════════════════════════════════════════════════════════════════════
 
 def is_admin(uid: int) -> bool:
-    return uid == ADMIN_ID
+    return ADMIN_ID > 0 and uid == ADMIN_ID
+
 
 @dp.message(Command("adminpanel"))
 async def admin_panel(message: types.Message):
-    """Главное меню админ-панели."""
     if not is_admin(message.from_user.id):
         return
-        
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📈 RTP Stats", callback_data="admin_rtp"),
-         InlineKeyboardButton(text="👥 Users", callback_data="admin_users")],
-        [InlineKeyboardButton(text="🔄 Сброс Daily (себе)", callback_data="admin_reset")]
-    ])
-    await message.answer("🛠 <b>Админ-панель</b>\n\nВыбери действие:", reply_markup=kb)
-
-@dp.callback_query(F.data == "admin_rtp")
-async def admin_rtp(call: CallbackQuery):
-    """Показывает статистику RTP по всем играм."""
-    if not is_admin(call.from_user.id):
-        return
-        
-    stats = rtp_engine.get_stats()
-    txt = "📈 <b>RTP Мониторинг</b>\n\n"
-    
-    for game, data in stats.items():
-        txt += (
-            f"<b>{game.capitalize()}</b>\n"
-            f"├ Ставок: {data['wagered']:.2f} ★\n"
-            f"├ Выплат: {data['returned']:.2f} ★\n"
-            f"├ Реальный RTP: {data['real_rtp']:.1f}%\n"
-            f"└ Фаза: {data['direction'].upper()}\n\n"
-        )
-        
-    await call.message.edit_text(txt, reply_markup=call.message.reply_markup)
-
-@dp.callback_query(F.data == "admin_users")
-async def admin_users(call: CallbackQuery):
-    """Показывает топ-10 юзеров по балансу."""
-    if not is_admin(call.from_user.id):
-        return
-        
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute(
-            "SELECT user_id, first_name, balance FROM users ORDER BY balance DESC LIMIT 10"
-        ) as cur:
-            users = await cur.fetchall()
-            
-    txt = "👥 <b>Топ-10 юзеров</b>\n\n"
-    for u in users:
-        txt += f"ID: <code>{u[0]}</code> | {u[1]} | <b>{u[2]:.2f} ★</b>\n"
-        
-    await call.message.edit_text(txt, reply_markup=call.message.reply_markup)
+        cur = await db.execute("SELECT COUNT(*),COALESCE(SUM(balance),0) FROM users")
+        users, points = await cur.fetchone()
+    await message.answer(f"🛠 <b>CrashRoyal admin</b>\nИгроков: {users}\nВсего игровых очков: {int(points)}")
 
-@dp.callback_query(F.data == "admin_reset")
-async def admin_reset(call: CallbackQuery):
-    """Сбрасывает кулдаун ежедневного бонуса для админа."""
-    if not is_admin(call.from_user.id):
+
+async def run_bot() -> None:
+    if bot is None:
+        log.error("Bot not started: BOT_TOKEN environment variable is missing")
         return
-        
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "UPDATE users SET last_bonus = 0 WHERE user_id = ?",
-            (call.from_user.id,)
-        )
-        await db.commit()
-        
-    await call.answer("✅ Твой Daily сброшен!", show_alert=True)
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: ОБРАБОТКА ПЛАТЕЖЕЙ
-# ═══════════════════════════════════════════════════════════════════════════════
 
-@dp.pre_checkout_query()
-async def pre_checkout(q: PreCheckoutQuery):
-    """Подтверждает готовность принять платеж."""
-    await bot.answer_pre_checkout_query(q.id, ok=True)
-
-@dp.message(F.successful_payment)
-async def on_pay(message: types.Message):
-    """Обрабатывает успешный платеж."""
-    try:
-        amount = int(message.successful_payment.invoice_payload.split("_")[1])
-        await update_balance(message.from_user.id, amount)
-        await log_transaction(message.from_user.id, amount, "stars_donate")
-        await message.answer(f"✅ Баланс пополнен на <b>{amount}</b> ★")
-        logger.info(f"Юзер {message.from_user.id} пополнил на {amount} ★")
-    except Exception as e:
-        logger.error(f"Payment error: {e}")
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# БЛОК: ЗАПУСК (FastAPI + Бот)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-async def main():
-    """Главная функция запуска."""
-    # Запускаем FastAPI в фоне
+async def main() -> None:
+    if bot is None:
+        raise RuntimeError("Set BOT_TOKEN in environment variables")
     config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="info")
     server = uvicorn.Server(config)
-    asyncio.create_task(server.serve())
-    
-    logger.info("🚀 Сервер FastAPI запущен")
-    logger.info("🚀 Бот запускается...")
-    
-    # Удаляем старый вебхук
-    await bot.delete_webhook(drop_pending_updates=True)
-    
-    # Запускаем бота
-    await dp.start_polling(bot)
+    server_task = asyncio.create_task(server.serve())
+    try:
+        await run_bot()
+    finally:
+        server.should_exit = True
+        await server_task
+        await bot.session.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
