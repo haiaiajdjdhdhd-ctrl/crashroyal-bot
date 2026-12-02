@@ -27,7 +27,7 @@ MIN_BET = 100
 BONUS_CD = 86400
 BONUS_MIN, BONUS_MAX = 500, 1500
 REFERRAL_REWARD = 5000
-WEBAPP_URL = "https://haiaiajdjdhdhd-ctrl.github.io/webapp/?v=31" # ссылка на твой гитхаб
+WEBAPP_URL = "https://haiaiajdjdhdhd-ctrl.github.io/webapp/?v=51" # ссылка на твой гитхаб
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://your-app.onrender.com") # Render подставит сам
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
