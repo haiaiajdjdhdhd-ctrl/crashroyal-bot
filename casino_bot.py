@@ -1,9 +1,9 @@
-"""CrashRoyal / Gift Run backend.
+"""CrashRoyal backend.
 Virtual, non-purchasable points only. No deposits, cash-out, transfers or wagering.
 Python 3.11+, aiogram 3, FastAPI, aiosqlite.
 """
 from __future__ import annotations
-import asyncio, hashlib, hmac, json, logging, os, random, time
+import asyncio, base64, hashlib, hmac, io, json, logging, os, random, time
 from contextlib import asynccontextmanager
 from html import escape
 from typing import Any
@@ -15,6 +15,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, CallbackQuery
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
@@ -38,6 +39,7 @@ rng = random.SystemRandom()
 locks: dict[int, asyncio.Lock] = {}
 mines_sessions: dict[int, dict[str, Any]] = {}
 flight_sessions: dict[int, dict[str, Any]] = {}
+avatar_cache: dict[int, tuple[float, str]] = {}
 
 def lock_for(uid: int) -> asyncio.Lock:
     return locks.setdefault(uid, asyncio.Lock())
@@ -49,7 +51,7 @@ async def init_db():
         CREATE TABLE IF NOT EXISTS users(
           user_id INTEGER PRIMARY KEY, username TEXT DEFAULT '', first_name TEXT DEFAULT '',
           balance INTEGER NOT NULL DEFAULT 0, last_bonus REAL NOT NULL DEFAULT 0,
-          bonus_total INTEGER NOT NULL DEFAULT 0, games INTEGER NOT NULL DEFAULT 0,
+          bonus_total INTEGER NOT NULL DEFAULT 0, games INTEGER NOT NULL DEFAULT 0, total_spent INTEGER NOT NULL DEFAULT 0,
           is_banned INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
           farm_last REAL NOT NULL DEFAULT 0, upgrade_level INTEGER NOT NULL DEFAULT 1
         );
@@ -84,6 +86,7 @@ async def init_db():
                 "games": "INTEGER NOT NULL DEFAULT 0",
                 "farm_last": "REAL NOT NULL DEFAULT 0",
                 "upgrade_level": "INTEGER NOT NULL DEFAULT 1",
+                "total_spent": "INTEGER NOT NULL DEFAULT 0",
             },
             "inventory": {
                 "emoji": "TEXT NOT NULL DEFAULT '🎁'",
@@ -179,13 +182,48 @@ app.add_middleware(CORSMiddleware, allow_origins=[WEB_ORIGIN] if WEB_ORIGIN != "
 @app.get("/health")
 async def health(): return {"ok": True, "service": "CrashRoyal"}
 
+@app.get("/")
+async def root_status():
+    # Serve the Mini App from the same origin as the API to avoid CORS/API URL mistakes.
+    index_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+    if os.path.isfile(index_path):
+        return FileResponse(index_path, media_type="text/html")
+    return {"service":"CrashRoyal API","status":"online","health":"/health","hint":"Place index.html beside main.py"}
+
+async def telegram_avatar_data(uid: int, provided: str = "") -> str:
+    if provided:
+        return provided
+    cached = avatar_cache.get(uid)
+    if cached and time.time() - cached[0] < 3600:
+        return cached[1]
+    if not bot:
+        return ""
+    try:
+        photos = await bot.get_user_profile_photos(uid, limit=1)
+        if not photos.photos:
+            return ""
+        photo = photos.photos[0][-1]
+        file_info = await bot.get_file(photo.file_id)
+        buffer = io.BytesIO()
+        await bot.download_file(file_info.file_path, destination=buffer)
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        data_uri = "data:image/jpeg;base64," + encoded
+        avatar_cache[uid] = (time.time(), data_uri)
+        return data_uri
+    except Exception:
+        log.exception("Could not load Telegram avatar for %s", uid)
+        return ""
+
 @app.get("/api/profile")
 async def profile(request: Request):
     u = await auth_user(request); row = await get_user(u["id"])
     async with aiosqlite.connect(DB_NAME) as db:
         cur = await db.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (u["id"],))
         inv_count = (await cur.fetchone())[0]
-    return {"id":u["id"],"name":u.get("first_name") or "Игрок","photo":u.get("photo_url",""),
+    level = int(row.get("upgrade_level", 1))
+    display_name = (u.get("first_name", "") + (" " + u.get("last_name", "") if u.get("last_name") else "")).strip() or "Игрок"
+    return {"id":u["id"],"name":display_name,"username":u.get("username", ""),"photo":await telegram_avatar_data(u["id"],u.get("photo_url", "")),
+            "level":level,"total_spent":row.get("total_spent", 0),
             "balance":row["balance"],"last_bonus":row["last_bonus"],
             "bonus_total":row["bonus_total"],"bonus_available":time.time()-row["last_bonus"]>=BONUS_COOLDOWN,
             "games":row["games"],"inventory_count":inv_count,"achievements":min(9,row["games"]//3)}
@@ -290,16 +328,26 @@ async def flight_stop(request: Request):
 
 @app.post("/api/upgrade/collect")
 async def upgrade_collect(request: Request):
-    u=await auth_user(request); uid=u["id"]
+    """A fixed-price collection upgrade; no random outcome or stake mechanic."""
+    u=await auth_user(request); uid=u["id"]; cost=50
     async with lock_for(uid):
-        row=await get_user(uid); level=row["upgrade_level"]+1
         async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("UPDATE users SET upgrade_level=?,games=games+1 WHERE user_id=?",(level,uid))
+            await db.execute("BEGIN IMMEDIATE")
+            cur=await db.execute("SELECT balance,upgrade_level,is_banned FROM users WHERE user_id=?",(uid,))
+            row=await cur.fetchone()
+            if not row or row[2]:
+                await db.rollback(); raise HTTPException(403,"Аккаунт недоступен")
+            if row[0] < cost:
+                await db.rollback(); raise HTTPException(400,f"Нужно {cost} очков для улучшения")
+            level=int(row[1])+1
+            await db.execute("UPDATE users SET balance=balance-?,total_spent=total_spent+?,upgrade_level=?,games=games+1 WHERE user_id=?",(cost,cost,level,uid))
+            await db.execute("INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",(uid,-cost,"collection_upgrade",time.time()))
             await db.execute("INSERT INTO inventory(user_id,item_name,emoji,points,created_at) VALUES(?,?,?,?,?)",
                              (uid,f"Элемент уровня {level}",["💎","🪄","👑","🌟"][level%4],level*10,time.time()))
             await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"upgrade",0,time.time()))
+            cur=await db.execute("SELECT balance FROM users WHERE user_id=?",(uid,)); balance=int((await cur.fetchone())[0])
             await db.commit()
-        return {"level":level,"balance":row["balance"]}
+        return {"level":level,"balance":balance,"spent":cost}
 
 @app.post("/api/farm/collect")
 async def farm_collect(request: Request):
@@ -318,12 +366,22 @@ async def promo(request: Request, data: PromoRequest):
     u=await auth_user(request); uid=u["id"]; code=data.code.upper()
     amount=PROMO_CODES.get(code)
     if amount is None: raise HTTPException(404,"Промокод не найден")
-    async with aiosqlite.connect(DB_NAME) as db:
-        try:
-            await db.execute("INSERT INTO promo_uses(user_id,code,created_at) VALUES(?,?,?)",(uid,code,time.time()))
+    async with lock_for(uid):
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute("INSERT INTO promo_uses(user_id,code,created_at) VALUES(?,?,?)",(uid,code,time.time()))
+            except aiosqlite.IntegrityError:
+                await db.rollback()
+                raise HTTPException(409,"Этот промокод уже использован")
+            cur=await db.execute("UPDATE users SET balance=balance+? WHERE user_id=? AND is_banned=0",(amount,uid))
+            if cur.rowcount!=1:
+                await db.rollback()
+                raise HTTPException(403,"Аккаунт недоступен")
+            await db.execute("INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",(uid,amount,"promo:"+code,time.time()))
+            cur=await db.execute("SELECT balance FROM users WHERE user_id=?",(uid,))
+            balance=(await cur.fetchone())[0]
             await db.commit()
-        except aiosqlite.IntegrityError: raise HTTPException(409,"Этот промокод уже использован")
-    balance=await change_points(uid,amount,"promo:"+code)
     return {"amount":amount,"balance":balance}
 
 # ── Telegram bot and admin panel ──────────────────────────────────────────────
@@ -347,8 +405,8 @@ async def start_cmd(message:types.Message):
     u=message.from_user
     await ensure_user(u.id,u.username or "",u.first_name or "")
     row=await get_user(u.id)
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть Gift Run",web_app=WebAppInfo(url=WEBAPP_URL))]])
-    await message.answer(f"🎁 <b>Gift Run</b>\n\nПривет, {escape(u.first_name or 'игрок')}!\n◉ Очки: <b>{row['balance']}</b>",reply_markup=kb)
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть CrashRoyal",web_app=WebAppInfo(url=WEBAPP_URL))]])
+    await message.answer(f"👑 <b>CrashRoyal</b>\n\nПривет, {escape(u.first_name or 'игрок')}!\n◉ Очки: <b>{row['balance']}</b>",reply_markup=kb)
 
 @dp.message(Command("admin"))
 async def admin_cmd(message:types.Message):
