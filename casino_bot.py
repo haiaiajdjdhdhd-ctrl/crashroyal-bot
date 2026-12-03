@@ -1,4 +1,7 @@
-"""CrashRoyal backend. Virtual points only."""
+"""CrashRoyal / Gift Run backend.
+Virtual, non-purchasable points only. No deposits, cash-out, transfers or wagering.
+Python 3.11+, aiogram 3, FastAPI, aiosqlite.
+"""
 from __future__ import annotations
 import asyncio, hashlib, hmac, json, logging, os, random, time
 from contextlib import asynccontextmanager
@@ -9,409 +12,451 @@ import aiosqlite
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, CallbackQuery
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9244901048:AAHlHeGwCwBM-3WSH4y0ERLCd1vgc9ujAh4").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "5784283526"))
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://haiaiajdjdhdhd-ctrl.github.io/webapp/")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://YOUR-USERNAME.github.io/crashroyal/")
+WEB_ORIGIN = os.getenv("WEB_ORIGIN", "*")
 DB_NAME = os.getenv("DB_NAME", "crashroyal.db")
 PORT = int(os.getenv("PORT", "8081"))
-ALLOWED_ORIGINS = ["*"]
-MIN_BET, MAX_BET = 100, 1_000_000
-BONUS_COOLDOWN = 86_400
-BONUS_MIN, BONUS_MAX = 500, 1_500
-UPGRADE_MULTS = (1.5, 2, 3, 5, 10, 25, 50)
-INIT_DATA_MAX_AGE = 86_400
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("CrashRoyal")
+BONUS_COOLDOWN = 86400
+BONUS_AMOUNT = 100
+MINES_REWARD_PER_SAFE = 8
+FLIGHT_MAX_SECONDS = 12
+PROMO_CODES = {"GIFT2026": 75, "WELCOME": 50}
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("crashroyal")
 bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) if BOT_TOKEN else None
 dp = Dispatcher()
 rng = random.SystemRandom()
-user_locks: dict[int, asyncio.Lock] = {}
-active_crashes: dict[int, dict[str, Any]] = {}
-active_mines: dict[int, dict[str, Any]] = {}
+locks: dict[int, asyncio.Lock] = {}
+mines_sessions: dict[int, dict[str, Any]] = {}
+flight_sessions: dict[int, dict[str, Any]] = {}
 
 def lock_for(uid: int) -> asyncio.Lock:
-    return user_locks.setdefault(uid, asyncio.Lock())
+    return locks.setdefault(uid, asyncio.Lock())
 
-# ── DB ─────────────────────────────────────────────────────────────────────────
-async def init_db() -> None:
+async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
         await db.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY, username TEXT DEFAULT '', first_name TEXT DEFAULT '',
-            balance REAL DEFAULT 0, wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
-            last_bonus REAL DEFAULT 0, created_at REAL DEFAULT 0, lang TEXT DEFAULT 'ru',
-            is_banned INTEGER DEFAULT 0, total_wagered REAL DEFAULT 0, referrer_id INTEGER DEFAULT NULL
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS users(
+          user_id INTEGER PRIMARY KEY, username TEXT DEFAULT '', first_name TEXT DEFAULT '',
+          balance INTEGER NOT NULL DEFAULT 0, last_bonus REAL NOT NULL DEFAULT 0,
+          bonus_total INTEGER NOT NULL DEFAULT 0, games INTEGER NOT NULL DEFAULT 0,
+          is_banned INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+          farm_last REAL NOT NULL DEFAULT 0, upgrade_level INTEGER NOT NULL DEFAULT 1
         );
-        CREATE TABLE IF NOT EXISTS inventory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, item_name TEXT,
-            item_price REAL, status TEXT DEFAULT 'inventory', created_at REAL
+        CREATE TABLE IF NOT EXISTS inventory(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+          item_name TEXT NOT NULL, emoji TEXT NOT NULL, points INTEGER NOT NULL DEFAULT 0,
+          created_at REAL NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS game_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, game_type TEXT,
-            bet REAL, win_amount REAL, multiplier REAL, timestamp REAL
+        CREATE TABLE IF NOT EXISTS transactions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+          amount INTEGER NOT NULL, reason TEXT NOT NULL, actor INTEGER DEFAULT 0,
+          created_at REAL NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, task_id TEXT, completed_at REAL
+        CREATE TABLE IF NOT EXISTS game_history(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+          game TEXT NOT NULL, points INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS promo_uses(
+          user_id INTEGER NOT NULL, code TEXT NOT NULL, created_at REAL NOT NULL,
+          PRIMARY KEY(user_id,code)
+        );
+        CREATE TABLE IF NOT EXISTS admin_log(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER NOT NULL,
+          action TEXT NOT NULL, target_id INTEGER DEFAULT 0, amount INTEGER DEFAULT 0,
+          created_at REAL NOT NULL
         );
         """)
+        # Safe additive migrations for an existing database from the earlier build.
+        migrations = {
+            "users": {
+                "bonus_total": "INTEGER NOT NULL DEFAULT 0",
+                "games": "INTEGER NOT NULL DEFAULT 0",
+                "farm_last": "REAL NOT NULL DEFAULT 0",
+                "upgrade_level": "INTEGER NOT NULL DEFAULT 1",
+            },
+            "inventory": {
+                "emoji": "TEXT NOT NULL DEFAULT '🎁'",
+                "points": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "game_history": {
+                "game": "TEXT NOT NULL DEFAULT 'legacy'",
+                "points": "INTEGER NOT NULL DEFAULT 0",
+                "created_at": "REAL NOT NULL DEFAULT 0",
+            },
+        }
+        for table, columns in migrations.items():
+            cur = await db.execute(f"PRAGMA table_info({table})")
+            present = {row[1] for row in await cur.fetchall()}
+            for column, declaration in columns.items():
+                if column not in present:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         await db.commit()
 
-async def ensure_user(uid: int, username: str = "", first_name: str = "", ref_id: int = None) -> None:
+async def ensure_user(uid: int, username: str = "", first_name: str = ""):
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO users(user_id,username,first_name,created_at,referrer_id) VALUES(?,?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
-            (uid, username, first_name, time.time(), ref_id)
-        )
+        await db.execute("""INSERT INTO users(user_id,username,first_name,created_at)
+          VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+          username=excluded.username, first_name=excluded.first_name""",
+          (uid, username, first_name, time.time()))
         await db.commit()
 
-async def user_row(uid: int):
+async def get_user(uid: int):
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM users WHERE user_id=?", (uid,))
         row = await cur.fetchone()
-        if not row: raise HTTPException(404, "Профиль не найден")
-        if row["is_banned"]: raise HTTPException(403, "Аккаунт ограничен")
-        return row
+    if not row: raise HTTPException(404, "Пользователь не найден")
+    if row["is_banned"]: raise HTTPException(403, "Аккаунт ограничен")
+    return dict(row)
 
-async def change_balance(uid: int, delta: float, wager: float = 0) -> float:
+async def change_points(uid: int, amount: int, reason: str, actor: int = 0):
+    if amount == 0: return (await get_user(uid))["balance"]
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("BEGIN IMMEDIATE")
-        cur = await db.execute(
-            "UPDATE users SET balance=balance+?, total_wagered=total_wagered+? WHERE user_id=? AND is_banned=0 AND balance+?>=0",
-            (delta, wager, uid, delta)
-        )
+        cur = await db.execute("UPDATE users SET balance=balance+? WHERE user_id=? AND is_banned=0 AND balance+?>=0",
+                               (amount, uid, amount))
         if cur.rowcount != 1:
             await db.rollback()
-            raise HTTPException(400, "Недостаточно средств")
+            raise HTTPException(400, "Пользователь не найден или недостаточно очков")
+        await db.execute("INSERT INTO transactions(user_id,amount,reason,actor,created_at) VALUES(?,?,?,?,?)",
+                         (uid, amount, reason, actor, time.time()))
         cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
-        row = await cur.fetchone()
+        balance = int((await cur.fetchone())[0])
         await db.commit()
-        return float(row[0])
+    return balance
 
-async def record_game(uid: int, game: str, bet: float, returned: float, mult: float, won: bool) -> None:
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)",
-            (uid, game, bet, returned, mult, time.time())
-        )
-        await db.execute(f"UPDATE users SET {'wins' if won else 'losses'}={'wins' if won else 'losses'}+1 WHERE user_id=?", (uid,))
-        await db.commit()
-
-# ── AUTH ───────────────────────────────────────────────────────────────────────
-def verify_tg_data(init_data: str) -> dict | None:
-    if not BOT_TOKEN or not init_data: return None
+def verify_init_data(raw: str) -> dict | None:
+    if not BOT_TOKEN or not raw: return None
     try:
-        pairs = parse_qsl(init_data, keep_blank_values=True)
+        pairs = parse_qsl(raw, keep_blank_values=True)
         data = dict(pairs)
-        received_hash = data.pop("hash", None)
-        if not received_hash or "user" not in data or "auth_date" not in data: return None
+        received = data.pop("hash", None)
+        if not received or "user" not in data or "auth_date" not in data: return None
         auth_date = int(data["auth_date"])
-        now = int(time.time())
-        if auth_date > now + 60 or now - auth_date > INIT_DATA_MAX_AGE: return None
-        check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+        if auth_date > int(time.time()) + 60 or int(time.time()) - auth_date > 86400: return None
+        check = "\n".join(f"{k}={v}" for k,v in sorted(data.items()))
         secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, received_hash): return None
-        parsed_user = json.loads(data["user"])
-        return parsed_user if isinstance(parsed_user, dict) and "id" in parsed_user else None
-    except Exception: return None
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received): return None
+        user = json.loads(data["user"])
+        return user if isinstance(user, dict) and isinstance(user.get("id"), int) else None
+    except Exception:
+        return None
 
 async def auth_user(request: Request) -> dict:
-    user = verify_tg_data(request.query_params.get("initData", ""))
-    if not user: raise HTTPException(403, "Не удалось подтвердить Telegram-профиль")
-    await ensure_user(int(user["id"]), user.get("username", ""), user.get("first_name", ""))
-    await user_row(int(user["id"]))
+    raw = request.headers.get("X-Telegram-Init-Data") or request.query_params.get("initData", "")
+    user = verify_init_data(raw)
+    if not user: raise HTTPException(403, "Открой Mini App через Telegram")
+    await ensure_user(user["id"], user.get("username",""), user.get("first_name",""))
+    row = await get_user(user["id"])
     return user
 
-def validate_bet(value: float) -> int:
-    if not isinstance(value, (int, float)) or not float(value).is_integer(): raise HTTPException(400, "Ставка должна быть целым числом")
-    bet = int(value)
-    if bet < MIN_BET or bet > MAX_BET: raise HTTPException(400, f"Ставка от {MIN_BET} до {MAX_BET}")
-    return bet
-
-# ── MODELS ─────────────────────────────────────────────────────────────────────
-class UpgradeRequest(BaseModel):
-    bet: int = Field(ge=MIN_BET, le=MAX_BET)
-    mult: float
-class DiceRequest(BaseModel):
-    bet: int = Field(ge=MIN_BET, le=MAX_BET)
-    chance: float = Field(ge=10, le=90)
-class MinesStart(BaseModel):
-    bet: int = Field(ge=MIN_BET, le=MAX_BET)
-    mines: int = Field(ge=1, le=24)
-class MinesClick(BaseModel):
+class MineClick(BaseModel):
     index: int = Field(ge=0, le=24)
-class SellItem(BaseModel):
-    item_id: int = Field(gt=0)
+class PromoRequest(BaseModel):
+    code: str = Field(min_length=2, max_length=32)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await init_db()
     yield
-app = FastAPI(title="CrashRoyal API", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
-# ── API ────────────────────────────────────────────────────────────────────────
+app = FastAPI(title="CrashRoyal API", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=[WEB_ORIGIN] if WEB_ORIGIN != "*" else ["*"],
+                   allow_methods=["GET","POST"], allow_headers=["Content-Type","X-Telegram-Init-Data"])
+
+@app.get("/health")
+async def health(): return {"ok": True, "service": "CrashRoyal"}
+
 @app.get("/api/profile")
-async def api_profile(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    row = await user_row(uid)
+async def profile(request: Request):
+    u = await auth_user(request); row = await get_user(u["id"])
     async with aiosqlite.connect(DB_NAME) as db:
-        cur = await db.execute("SELECT id,item_name,item_price FROM inventory WHERE user_id=? AND status='inventory' ORDER BY id DESC", (uid,))
-        inventory = await cur.fetchall()
-        cur = await db.execute("SELECT COUNT(*) FROM game_history WHERE user_id=?", (uid,))
-        games = (await cur.fetchone())[0]
-    return {
-        "id": uid, "name": user.get("first_name", "Игрок"), "balance": row["balance"],
-        "wins": row["wins"], "losses": row["losses"], "last_bonus": row["last_bonus"],
-        "lang": row["lang"], "photo": user.get("photo_url", ""), "games": games,
-        "inventory": [{"id": x[0], "name": x[1], "price": x[2]} for x in inventory],
-    }
+        cur = await db.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (u["id"],))
+        inv_count = (await cur.fetchone())[0]
+    return {"id":u["id"],"name":u.get("first_name") or "Игрок","photo":u.get("photo_url",""),
+            "balance":row["balance"],"last_bonus":row["last_bonus"],
+            "bonus_total":row["bonus_total"],"bonus_available":time.time()-row["last_bonus"]>=BONUS_COOLDOWN,
+            "games":row["games"],"inventory_count":inv_count,"achievements":min(9,row["games"]//3)}
 
 @app.post("/api/bonus")
-async def api_bonus(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
+async def bonus(request: Request):
+    u=await auth_user(request); uid=u["id"]
     async with lock_for(uid):
-        row = await user_row(uid)
-        now = time.time()
-        remaining = BONUS_COOLDOWN - (now - float(row["last_bonus"]))
-        if remaining > 0: raise HTTPException(400, f"Бонус через {int(remaining)} сек.")
-        amount = rng.randint(BONUS_MIN, BONUS_MAX)
+        row=await get_user(uid)
+        if time.time()-row["last_bonus"]<BONUS_COOLDOWN: raise HTTPException(429,"Ежедневный бонус уже получен")
+        now=time.time()
         async with aiosqlite.connect(DB_NAME) as db:
             await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("UPDATE users SET balance=balance+?,last_bonus=? WHERE user_id=? AND last_bonus=?", (amount, now, uid, row["last_bonus"]))
-            if cur.rowcount != 1:
-                await db.rollback(); raise HTTPException(409, "Бонус уже получен")
-            await db.execute("INSERT INTO transactions(user_id,amount,tx_type,timestamp) VALUES(?,?,?,?)", (uid, amount, "daily_bonus", now))
-            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
-            balance = (await cur.fetchone())[0]
+            cur=await db.execute("UPDATE users SET balance=balance+?,last_bonus=?,bonus_total=bonus_total+? WHERE user_id=? AND last_bonus=?",
+                                 (BONUS_AMOUNT,now,BONUS_AMOUNT,uid,row["last_bonus"]))
+            if cur.rowcount!=1: await db.rollback(); raise HTTPException(409,"Бонус уже получен")
+            await db.execute("INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",(uid,BONUS_AMOUNT,"daily_bonus",now))
+            await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"daily_bonus",BONUS_AMOUNT,now))
+            cur=await db.execute("SELECT balance FROM users WHERE user_id=?",(uid,)); balance=(await cur.fetchone())[0]
             await db.commit()
-        return {"amount": amount, "balance": balance}
+        return {"amount":BONUS_AMOUNT,"balance":balance}
 
-@app.post("/api/upgrade")
-async def api_upgrade(request: Request, data: UpgradeRequest):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    if data.mult not in UPGRADE_MULTS: raise HTTPException(400, "Недопустимый множитель")
-    async with lock_for(uid):
-        await user_row(uid)
-        chance = min(95.0, 95.0 / data.mult)
-        roll = rng.random() * 100
-        won = roll < chance
-        payout = int(data.bet * data.mult) if won else 0
-        async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("UPDATE users SET balance=balance-?,total_wagered=total_wagered+? WHERE user_id=? AND balance>=? AND is_banned=0", (data.bet, data.bet, uid, data.bet))
-            if cur.rowcount != 1:
-                await db.rollback(); raise HTTPException(400, "Недостаточно средств")
-            if won:
-                await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (payout, uid))
-                await db.execute("INSERT INTO inventory(user_id,item_name,item_price,created_at) VALUES(?,?,?,?)", (uid, f"Награда x{data.mult:g}", payout, time.time()))
-            await db.execute("UPDATE users SET " + ("wins=wins+1" if won else "losses=losses+1") + " WHERE user_id=?", (uid,))
-            await db.execute("INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)", (uid, "upgrade", data.bet, payout, data.mult if won else 0, time.time()))
-            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
-            balance = (await cur.fetchone())[0]
-            await db.commit()
-        return {"roll": round(roll, 4), "chance": round(chance, 2), "win": won, "win_amount": payout, "balance": balance}
+@app.get("/api/inventory")
+async def inventory(request: Request):
+    u=await auth_user(request)
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory=aiosqlite.Row
+        cur=await db.execute("SELECT id,item_name,emoji,points FROM inventory WHERE user_id=? ORDER BY id DESC",(u["id"],))
+        rows=await cur.fetchall()
+    return {"items":[{"id":x["id"],"name":x["item_name"],"emoji":x["emoji"],"points":x["points"]} for x in rows]}
 
-@app.post("/api/start_crash")
-async def api_start_crash(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    body = await request.json()
-    bet = validate_bet(body.get("bet", 0))
-    async with lock_for(uid):
-        if uid in active_crashes: raise HTTPException(409, "Раунд уже запущен")
-        await user_row(uid)
-        balance = await change_balance(uid, -bet, wager=bet)
-        point = max(1.01, round(0.97 / max(1.0 - rng.random(), 0.0001), 2))
-        point = min(point, 100.0)
-        active_crashes[uid] = {"bet": bet, "crash_point": point, "started": time.time()}
-        return {"balance": balance, "started": True}
+@app.get("/api/leaderboard")
+async def leaderboard(request: Request):
+    await auth_user(request)
+    async with aiosqlite.connect(DB_NAME) as db:
+        cur=await db.execute("SELECT first_name,balance FROM users WHERE is_banned=0 ORDER BY balance DESC LIMIT 20")
+        rows=await cur.fetchall()
+    return {"items":[{"name":x[0] or "Игрок","balance":x[1]} for x in rows]}
 
-@app.get("/api/crash_status")
-async def api_crash_status(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
+@app.post("/api/mines/start")
+async def mines_start(request: Request):
+    u=await auth_user(request); uid=u["id"]
     async with lock_for(uid):
-        game = active_crashes.get(uid)
-        if not game: return {"active": False, "balance": (await user_row(uid))["balance"]}
-        elapsed = time.time() - game["started"]
-        current = 1.0 + 0.022 * elapsed + 0.0008 * elapsed * elapsed
-        if current >= game["crash_point"]:
-            del active_crashes[uid]
-            await record_game(uid, "crash", game["bet"], 0, 0, False)
-            return {"active": False, "crashed": True, "balance": (await user_row(uid))["balance"]}
-        return {"active": True, "mult": round(current, 2)}
+        if uid in mines_sessions: raise HTTPException(409,"Раунд уже идёт")
+        mines_sessions[uid]={"mines":set(rng.sample(range(25),5)),"opened":set(),"started":time.time()}
+    return {"started":True}
 
-@app.post("/api/cashout_crash")
-async def api_cashout_crash(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    body = await request.json()
-    try: requested = float(body.get("mult", 1.0))
-    except: raise HTTPException(400, "Некорректный множитель")
+@app.post("/api/mines/click")
+async def mines_click(request: Request, data: MineClick):
+    u=await auth_user(request); uid=u["id"]
     async with lock_for(uid):
-        game = active_crashes.get(uid)
-        if not game: raise HTTPException(400, "Нет активного раунда")
-        elapsed = time.time() - game["started"]
-        server_mult = 1.0 + 0.022 * elapsed + 0.0008 * elapsed * elapsed
-        if server_mult >= game["crash_point"] or requested > server_mult + 0.15:
-            del active_crashes[uid]
-            await record_game(uid, "crash", game["bet"], 0, 0, False)
-            return {"win": 0, "balance": (await user_row(uid))["balance"], "crashed": True}
-        mult = min(requested, server_mult, game["crash_point"] - 0.01)
-        mult = max(1.0, mult)
-        payout = int(game["bet"] * mult)
-        balance = await change_balance(uid, payout)
-        await record_game(uid, "crash", game["bet"], payout, mult, True)
-        del active_crashes[uid]
-        return {"win": payout, "multiplier": round(mult, 2), "balance": balance, "crashed": False}
-
-@app.post("/api/play_dice")
-async def api_play_dice(request: Request, data: DiceRequest):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    async with lock_for(uid):
-        await user_row(uid)
-        won = rng.random() * 100 < data.chance
-        multiplier = 97.5 / data.chance
-        payout = int(data.bet * multiplier) if won else 0
-        async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("UPDATE users SET balance=balance-?,total_wagered=total_wagered+? WHERE user_id=? AND balance>=?", (data.bet, data.bet, uid, data.bet))
-            if cur.rowcount != 1:
-                await db.rollback(); raise HTTPException(400, "Недостаточно средств")
-            if won: await db.execute("UPDATE users SET balance=balance+?,wins=wins+1 WHERE user_id=?", (payout, uid))
-            else: await db.execute("UPDATE users SET losses=losses+1 WHERE user_id=?", (uid,))
-            await db.execute("INSERT INTO game_history(user_id,game_type,bet,win_amount,multiplier,timestamp) VALUES(?,?,?,?,?,?)", (uid, "dice", data.bet, payout, multiplier if won else 0, time.time()))
-            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
-            balance = (await cur.fetchone())[0]
-            await db.commit()
-        return {"win": won, "win_amt": payout, "balance": balance}
-
-@app.post("/api/start_mines")
-async def api_start_mines(request: Request, data: MinesStart):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    async with lock_for(uid):
-        if uid in active_mines: raise HTTPException(409, "Игра Mines уже запущена")
-        await user_row(uid)
-        balance = await change_balance(uid, -data.bet, wager=data.bet)
-        active_mines[uid] = {"bet": data.bet, "mines": set(rng.sample(range(25), data.mines)), "opened": set(), "mine_count": data.mines}
-        return {"balance": balance}
-
-@app.post("/api/click_mine")
-async def api_click_mine(request: Request, data: MinesClick):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    async with lock_for(uid):
-        game = active_mines.get(uid)
-        if not game: raise HTTPException(400, "Нет активной игры")
-        if data.index in game["opened"]: raise HTTPException(400, "Клетка уже открыта")
+        game=mines_sessions.get(uid)
+        if not game: raise HTTPException(400,"Сначала начни раунд")
+        if data.index in game["opened"]: raise HTTPException(409,"Клетка уже открыта")
         if data.index in game["mines"]:
-            del active_mines[uid]
-            await record_game(uid, "mines", game["bet"], 0, 0, False)
-            return {"is_mine": True, "mines": sorted(game["mines"]), "balance": (await user_row(uid))["balance"], "end": True}
+            revealed=sorted(game["mines"]); del mines_sessions[uid]
+            async with aiosqlite.connect(DB_NAME) as db:
+                await db.execute("UPDATE users SET games=games+1 WHERE user_id=?",(uid,))
+                await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"mines",0,time.time()))
+                await db.commit()
+            return {"is_safe":False,"revealed":revealed}
         game["opened"].add(data.index)
-        safe_total = 25 - game["mine_count"]
-        probability = 1.0
-        for i in range(len(game["opened"])): probability *= (safe_total - i) / (25 - i)
-        multiplier = (1 / probability) * 0.97
-        if len(game["opened"]) == safe_total:
-            payout = int(game["bet"] * multiplier)
-            balance = await change_balance(uid, payout)
-            await record_game(uid, "mines", game["bet"], payout, multiplier, True)
-            del active_mines[uid]
-            return {"is_mine": False, "mult": multiplier, "win": payout, "balance": balance, "end": True}
-        return {"is_mine": False, "mult": round(multiplier, 3), "opened": len(game["opened"])}
+        points=len(game["opened"])*MINES_REWARD_PER_SAFE
+        return {"is_safe":True,"round_points":points}
 
-@app.post("/api/cashout_mines")
-async def api_cashout_mines(request: Request):
-    user = await auth_user(request)
-    uid = int(user["id"])
+@app.post("/api/mines/finish")
+async def mines_finish(request: Request):
+    u=await auth_user(request); uid=u["id"]
     async with lock_for(uid):
-        game = active_mines.get(uid)
-        if not game or not game["opened"]: raise HTTPException(400, "Нет игры для кэшаута")
-        safe_total = 25 - game["mine_count"]
-        probability = 1.0
-        for i in range(len(game["opened"])): probability *= (safe_total - i) / (25 - i)
-        multiplier = (1 / probability) * 0.97
-        payout = int(game["bet"] * multiplier)
-        balance = await change_balance(uid, payout)
-        await record_game(uid, "mines", game["bet"], payout, multiplier, True)
-        del active_mines[uid]
-        return {"win": payout, "balance": balance}
-
-@app.post("/api/sell_item")
-async def api_sell_item(request: Request, data: SellItem):
-    user = await auth_user(request)
-    uid = int(user["id"])
-    async with lock_for(uid):
+        game=mines_sessions.pop(uid,None)
+        if not game or not game["opened"]: raise HTTPException(400,"Нет открытых безопасных клеток")
+        awarded=len(game["opened"])*MINES_REWARD_PER_SAFE
+        balance=await change_points(uid,awarded,"mines_reward")
         async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("SELECT item_price FROM inventory WHERE id=? AND user_id=? AND status='inventory'", (data.item_id, uid))
-            row = await cur.fetchone()
-            if not row:
-                await db.rollback(); raise HTTPException(404, "Предмет не найден")
-            price = int(row[0])
-            await db.execute("UPDATE inventory SET status='sold' WHERE id=? AND user_id=?", (data.item_id, uid))
-            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (price, uid))
-            cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
-            balance = (await cur.fetchone())[0]
+            await db.execute("UPDATE users SET games=games+1 WHERE user_id=?",(uid,))
+            await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"mines",awarded,time.time()))
             await db.commit()
-        return {"balance": balance}
+        return {"awarded":awarded,"balance":balance}
 
-# ── BOT ────────────────────────────────────────────────────────────────────────
+@app.post("/api/flight/start")
+async def flight_start(request: Request):
+    u=await auth_user(request); uid=u["id"]
+    async with lock_for(uid):
+        if uid in flight_sessions: raise HTTPException(409,"Полёт уже идёт")
+        flight_sessions[uid]={"started":time.time()}
+    return {"started":True}
+
+@app.post("/api/flight/stop")
+async def flight_stop(request: Request):
+    u=await auth_user(request); uid=u["id"]
+    async with lock_for(uid):
+        game=flight_sessions.pop(uid,None)
+        if not game: raise HTTPException(400,"Нет активного полёта")
+        elapsed=min(FLIGHT_MAX_SECONDS,max(0,time.time()-game["started"]))
+        points=min(120,int(elapsed*10))
+        balance=await change_points(uid,points,"flight_activity")
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("UPDATE users SET games=games+1 WHERE user_id=?",(uid,))
+            await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"flight",points,time.time()))
+            await db.commit()
+        return {"awarded":points,"balance":balance,"multiplier":round(1+elapsed*.22+elapsed*elapsed*.025,2)}
+
+@app.post("/api/upgrade/collect")
+async def upgrade_collect(request: Request):
+    u=await auth_user(request); uid=u["id"]
+    async with lock_for(uid):
+        row=await get_user(uid); level=row["upgrade_level"]+1
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("UPDATE users SET upgrade_level=?,games=games+1 WHERE user_id=?",(level,uid))
+            await db.execute("INSERT INTO inventory(user_id,item_name,emoji,points,created_at) VALUES(?,?,?,?,?)",
+                             (uid,f"Элемент уровня {level}",["💎","🪄","👑","🌟"][level%4],level*10,time.time()))
+            await db.execute("INSERT INTO game_history(user_id,game,points,created_at) VALUES(?,?,?,?)",(uid,"upgrade",0,time.time()))
+            await db.commit()
+        return {"level":level,"balance":row["balance"]}
+
+@app.post("/api/farm/collect")
+async def farm_collect(request: Request):
+    u=await auth_user(request); uid=u["id"]
+    async with lock_for(uid):
+        row=await get_user(uid); now=time.time()
+        if now-row["farm_last"]<3600: raise HTTPException(429,"Ферма восстановится через час")
+        amount=20
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("UPDATE users SET farm_last=? WHERE user_id=?",(now,uid)); await db.commit()
+        balance=await change_points(uid,amount,"farm_collect")
+        return {"amount":amount,"balance":balance}
+
+@app.post("/api/promo")
+async def promo(request: Request, data: PromoRequest):
+    u=await auth_user(request); uid=u["id"]; code=data.code.upper()
+    amount=PROMO_CODES.get(code)
+    if amount is None: raise HTTPException(404,"Промокод не найден")
+    async with aiosqlite.connect(DB_NAME) as db:
+        try:
+            await db.execute("INSERT INTO promo_uses(user_id,code,created_at) VALUES(?,?,?)",(uid,code,time.time()))
+            await db.commit()
+        except aiosqlite.IntegrityError: raise HTTPException(409,"Этот промокод уже использован")
+    balance=await change_points(uid,amount,"promo:"+code)
+    return {"amount":amount,"balance":balance}
+
+# ── Telegram bot and admin panel ──────────────────────────────────────────────
+def admin_only(uid:int)->bool: return ADMIN_ID>0 and uid==ADMIN_ID
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+      [InlineKeyboardButton(text="📊 Статистика",callback_data="adm:stats"),
+       InlineKeyboardButton(text="👥 Игроки",callback_data="adm:users")],
+      [InlineKeyboardButton(text="🔎 Найти игрока",callback_data="adm:find"),
+       InlineKeyboardButton(text="🧾 Последние операции",callback_data="adm:tx")],
+      [InlineKeyboardButton(text="➕ Начислить очки",callback_data="adm:credit"),
+       InlineKeyboardButton(text="➖ Списать очки",callback_data="adm:debit")],
+      [InlineKeyboardButton(text="🚫 Блокировка",callback_data="adm:ban"),
+       InlineKeyboardButton(text="✅ Разблокировка",callback_data="adm:unban")]
+    ])
+def back_admin():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню",callback_data="adm:home")]])
+
 @dp.message(CommandStart())
-async def cmd_start(message: types.Message):
-    args = message.text.split()
-    ref_id = None
-    if len(args) > 1 and args[1].startswith("ref_"):
-        try: ref_id = int(args[1].split("_")[1])
-        except: pass
-    u = message.from_user
-    await ensure_user(u.id, u.username or "", u.first_name or "", ref_id)
-    row = await user_row(u.id)
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть CrashRoyal", web_app=WebAppInfo(url=WEBAPP_URL))]])
-    await message.answer(f"👑 <b>CrashRoyal</b>\n\nПривет, {escape(u.first_name or 'игрок')}!\n🪙 Очки: <b>{int(row['balance'])}</b>", reply_markup=keyboard)
-
-def is_admin(uid: int) -> bool:
-    return ADMIN_ID > 0 and uid == ADMIN_ID
+async def start_cmd(message:types.Message):
+    u=message.from_user
+    await ensure_user(u.id,u.username or "",u.first_name or "")
+    row=await get_user(u.id)
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Открыть Gift Run",web_app=WebAppInfo(url=WEBAPP_URL))]])
+    await message.answer(f"🎁 <b>Gift Run</b>\n\nПривет, {escape(u.first_name or 'игрок')}!\n◉ Очки: <b>{row['balance']}</b>",reply_markup=kb)
 
 @dp.message(Command("admin"))
-async def admin_panel(message: types.Message):
-    if not is_admin(message.from_user.id): return
-    async with aiosqlite.connect(DB_NAME) as db:
-        cur = await db.execute("SELECT COUNT(*),COALESCE(SUM(balance),0) FROM users")
-        users, points = await cur.fetchone()
-    await message.answer(f"🛠 <b>Админ-панель</b>\nИгроков: {users}\nВсего очков: {int(points)}")
+async def admin_cmd(message:types.Message):
+    if not admin_only(message.from_user.id): return
+    await message.answer("👑 <b>CrashRoyal · Администрирование</b>\nВыбери действие:",reply_markup=admin_keyboard())
 
-async def run_bot() -> None:
-    if bot is None: return
+@dp.message(Command("user"))
+async def user_cmd(message:types.Message):
+    if not admin_only(message.from_user.id): return
+    parts=(message.text or "").split()
+    if len(parts)!=2 or not parts[1].isdigit():
+        await message.answer("Использование: <code>/user TELEGRAM_ID</code>"); return
+    await show_admin_user(message,int(parts[1]))
+
+async def show_admin_user(message_or_query,uid:int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory=aiosqlite.Row
+        cur=await db.execute("SELECT * FROM users WHERE user_id=?",(uid,)); r=await cur.fetchone()
+    if not r:
+        text_msg="Пользователь не найден"
+        if isinstance(message_or_query,types.Message): await message_or_query.answer(text_msg)
+        else: await message_or_query.message.edit_text(text_msg,reply_markup=back_admin())
+        return
+    text_msg=(f"👤 <b>Игрок {uid}</b>\nИмя: {escape(r['first_name'] or '—')}\n"
+              f"Username: @{escape(r['username'] or '—')}\nБаланс: <b>{r['balance']}</b>\n"
+              f"Раундов: {r['games']}\nСтатус: {'Заблокирован' if r['is_banned'] else 'Активен'}")
+    if isinstance(message_or_query,types.Message): await message_or_query.answer(text_msg)
+    else: await message_or_query.message.edit_text(text_msg,reply_markup=back_admin())
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_callback(c:CallbackQuery):
+    if not admin_only(c.from_user.id):
+        await c.answer("Нет доступа",show_alert=True); return
+    action=c.data.split(":",1)[1]
+    await c.answer()
+    if action=="home":
+        await c.message.edit_text("👑 <b>CrashRoyal · Администрирование</b>\nВыбери действие:",reply_markup=admin_keyboard())
+    elif action=="stats":
+        async with aiosqlite.connect(DB_NAME) as db:
+            cur=await db.execute("SELECT COUNT(*),COALESCE(SUM(balance),0),COALESCE(SUM(games),0) FROM users WHERE is_banned=0")
+            users,points,games=await cur.fetchone()
+            cur=await db.execute("SELECT COUNT(*) FROM users WHERE created_at>?",(time.time()-86400,))
+            new_users=(await cur.fetchone())[0]
+        await c.message.edit_text(f"📊 <b>Статистика</b>\nИгроков: {users}\nНовых за 24ч: {new_users}\nОчков в системе: {points}\nЗавершённых активностей: {games}",reply_markup=back_admin())
+    elif action=="users":
+        async with aiosqlite.connect(DB_NAME) as db:
+            cur=await db.execute("SELECT user_id,first_name,balance FROM users ORDER BY created_at DESC LIMIT 10")
+            rows=await cur.fetchall()
+        lines=[f"• <code>{x[0]}</code> · {escape(x[1] or 'Игрок')} · {x[2]} оч." for x in rows]
+        await c.message.edit_text("👥 <b>Последние игроки</b>\n"+"\n".join(lines or ["Пока пусто"]),reply_markup=back_admin())
+    elif action=="tx":
+        async with aiosqlite.connect(DB_NAME) as db:
+            cur=await db.execute("SELECT user_id,amount,reason,created_at FROM transactions ORDER BY id DESC LIMIT 12")
+            rows=await cur.fetchall()
+        lines=[f"• <code>{x[0]}</code> · {'+' if x[1]>=0 else ''}{x[1]} · {escape(x[2])}" for x in rows]
+        await c.message.edit_text("🧾 <b>Последние операции</b>\n"+"\n".join(lines or ["Операций пока нет"]),reply_markup=back_admin())
+    elif action in {"find","credit","debit","ban","unban"}:
+        hints={"find":"Отправь ID игрока:","credit":"Отправь: ID СУММА для начисления очков.","debit":"Отправь: ID СУММА для списания очков.","ban":"Отправь ID игрока для блокировки.","unban":"Отправь ID игрока для разблокировки."}
+        admin_pending[c.from_user.id]=action
+        await c.message.edit_text("✍️ "+hints[action],reply_markup=back_admin())
+
+admin_pending:dict[int,str]={}
+@dp.message()
+async def admin_text(message:types.Message):
+    uid=message.from_user.id
+    if not admin_only(uid) or uid not in admin_pending: return
+    action=admin_pending.pop(uid)
+    parts=(message.text or "").split()
+    try:
+        target=int(parts[0])
+        if action=="find":
+            await show_admin_user(message,target); return
+        if action in {"credit","debit"}:
+            if len(parts)!=2: raise ValueError
+            amount=int(parts[1])
+            if amount<=0 or amount>10_000_000: raise ValueError
+            row=await get_user(target) if action=="debit" else None
+            delta=amount if action=="credit" else -amount
+            balance=await change_points(target,delta,"admin_"+action,uid)
+            async with aiosqlite.connect(DB_NAME) as db:
+                await db.execute("INSERT INTO admin_log(admin_id,action,target_id,amount,created_at) VALUES(?,?,?,?,?)",
+                                 (uid,action,target,delta,time.time())); await db.commit()
+            await message.answer(f"✅ Баланс <code>{target}</code>: <b>{balance}</b> очков")
+        elif action in {"ban","unban"}:
+            async with aiosqlite.connect(DB_NAME) as db:
+                cur=await db.execute("UPDATE users SET is_banned=? WHERE user_id=?",(1 if action=="ban" else 0,target))
+                await db.execute("INSERT INTO admin_log(admin_id,action,target_id,created_at) VALUES(?,?,?,?)",(uid,action,target,time.time()))
+                await db.commit()
+            if cur.rowcount!=1: await message.answer("Пользователь не найден")
+            else: await message.answer("✅ Готово")
+    except (ValueError,IndexError):
+        await message.answer("Неверный формат. Открой /admin и повтори действие.")
+    except HTTPException as e:
+        await message.answer(escape(str(e.detail)))
+
+async def run_bot():
+    if not bot: return
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
-async def main() -> None:
-    config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="info")
-    server = uvicorn.Server(config)
-    server_task = asyncio.create_task(server.serve())
+async def main():
+    config=uvicorn.Config(app,host="0.0.0.0",port=PORT,log_level="info")
+    server=uvicorn.Server(config); task=asyncio.create_task(server.serve())
     try: await run_bot()
     finally:
-        server.should_exit = True
-        await server_task
+        server.should_exit=True
+        await task
         if bot: await bot.session.close()
 
-if __name__ == "__main__":
+if __name__=="__main__":
     asyncio.run(main())
