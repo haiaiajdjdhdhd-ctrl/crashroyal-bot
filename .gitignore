@@ -1,0 +1,16 @@
+# Окружение
+.env
+.venv
+env/
+venv/
+
+# Базы данных (чтобы не залить локальную sqlite)
+*.db
+*.sqlite3
+
+# Кэш Python
+__pycache__/
+*.pyc
+
+# Конфиги Render
+render.yaml
